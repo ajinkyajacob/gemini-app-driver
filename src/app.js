@@ -1,7 +1,10 @@
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { GeminiApp } from './gemini.js';
 import { applyGuard, guardStatus, restoreGuard } from './guard.js';
 import { resolveInstall } from './paths.js';
+import { UiaClient } from './uia-client.js';
+import { UiaGeminiApp } from './uia-gemini.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -66,6 +69,42 @@ export async function isCdpAlive(port) {
     return Boolean(classified.gemini || classified.signIn || classified.accounts || classified.appPage);
   } catch {
     return false;
+  }
+}
+
+export function resolveTransport(install = resolveInstall(), guard = guardStatus(install)) {
+  const forced = (process.env.GEMINI_DRIVER_MODE || 'auto').trim().toLowerCase();
+  if (forced === 'cdp' || forced === 'uia') return forced;
+  return guard.integrityProtected ? 'uia' : 'cdp';
+}
+
+export function createDriver({ transport = 'cdp', port = DEFAULT_PORT, log = () => {} } = {}) {
+  return transport === 'uia' ? new UiaGeminiApp({ log }) : new GeminiApp({ port, log });
+}
+
+export async function isUiaAlive() {
+  const client = new UiaClient();
+  try {
+    const probe = await client.call('probe', {}, { timeoutMs: 8000 });
+    if (!probe?.found) return false;
+    const docs = probe.docs || [];
+    return docs.some((doc) => /^https:\/\/(gemini|accounts)\.google\.com|\/sign_in\//i.test(doc.url || ''));
+  } catch {
+    return false;
+  } finally {
+    client.close();
+  }
+}
+
+async function getUiaAuthState() {
+  const client = new UiaClient();
+  try {
+    const snap = await client.call('snapshot', {}, { timeoutMs: 10000 });
+    return { state: snap.authState || 'unknown', url: snap.url || null };
+  } catch {
+    return { state: 'unreachable', url: null };
+  } finally {
+    client.close();
   }
 }
 
@@ -135,6 +174,17 @@ export function launch(port = DEFAULT_PORT, install = resolveInstall()) {
   return child.pid;
 }
 
+export function launchUia(install = resolveInstall()) {
+  const child = spawn(install.launcherExe, ['--force-renderer-accessibility'], {
+    cwd: install.root,
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: false,
+  });
+  child.unref();
+  return child.pid;
+}
+
 export async function waitForCdp(port, { timeoutMs = 45000 } = {}) {
   const started = Date.now();
   let lastError = null;
@@ -163,11 +213,107 @@ export async function waitForCdp(port, { timeoutMs = 45000 } = {}) {
   );
 }
 
-export async function ensureCdp({ port = DEFAULT_PORT, restart = true, log = () => {} } = {}) {
+export async function waitForUia({ timeoutMs = 45000 } = {}) {
+  const client = new UiaClient();
+  const started = Date.now();
+  let lastError = null;
+  try {
+    while (Date.now() - started < timeoutMs) {
+      try {
+        const snap = await client.call('snapshot', {}, { timeoutMs: 8000 });
+        if (snap.authState === 'signed-in' || snap.authState === 'sign-in-required') {
+          return { auth: snap.authState, url: snap.url || null };
+        }
+        lastError = new Error('Gemini window is still loading.');
+      } catch (error) {
+        lastError = error;
+      }
+      await sleep(500);
+    }
+  } finally {
+    client.close();
+  }
+  throw new Error(
+    `Timed out waiting for Gemini UI Automation to become ready. ${lastError ? lastError.message : ''} ` +
+      'If Gemini is asking you to sign in, sign in once in the app window, then run "login" (or retry).',
+  );
+}
+
+async function ensureCleanAsarForIntegrity(install, guard, log) {
+  if (!guard.integrityProtected || guard.state !== 'patched') return;
+  if (await isRunning()) await quitApp();
+  const restored = restoreGuard(install);
+  if (restored.changed) {
+    log(`restored clean app.asar for integrity-protected v${install.version}`);
+  }
+}
+
+export async function ensureDriver({ port = DEFAULT_PORT, restart = true, log = () => {} } = {}) {
   const install = resolveInstall();
-  if (await isCdpAlive(port)) {
+  const guard = guardStatus(install);
+  const transport = resolveTransport(install, guard);
+
+  if (transport !== 'uia' && (await isCdpAlive(port))) {
     const auth = await getAuthState(port);
-    return { port, restarted: false, install, guard: guardStatus(install), auth: auth.state, url: auth.url };
+    return { transport: 'cdp', port, restarted: false, install, guard, auth: auth.state, url: auth.url };
+  }
+
+  if (transport === 'uia') {
+    await ensureCleanAsarForIntegrity(install, guard, log);
+    const liveAuth = await getUiaAuthState();
+    if (liveAuth.state === 'signed-in' || liveAuth.state === 'sign-in-required') {
+      return {
+        transport: 'uia',
+        port,
+        restarted: false,
+        install,
+        guard: guardStatus(install),
+        auth: liveAuth.state,
+        url: liveAuth.url,
+      };
+    }
+
+    if (!restart) {
+      throw new Error('Gemini desktop window is not ready for UIA. Run "setup" to start Gemini.');
+    }
+
+    if (await isRunning()) {
+      log('surfacing Gemini window for UI Automation');
+      launchUia(install);
+      try {
+        const ready = await waitForUia({ timeoutMs: 8000 });
+        return {
+          transport: 'uia',
+          port,
+          restarted: false,
+          install,
+          guard: guardStatus(install),
+          auth: ready.auth,
+          url: ready.url,
+        };
+      } catch {
+        log('restarting Gemini with UI Automation enabled');
+        await quitApp();
+      }
+    } else {
+      log('starting Gemini with UI Automation enabled');
+    }
+
+    launchUia(install);
+    const ready = await waitForUia();
+    return {
+      transport: 'uia',
+      port,
+      restarted: true,
+      install,
+      guard: guardStatus(install),
+      auth: ready.auth,
+      url: ready.url,
+    };
+  }
+
+  if (guard.integrityProtected) {
+    applyGuard(install);
   }
 
   if (!restart) {
@@ -185,12 +331,13 @@ export async function ensureCdp({ port = DEFAULT_PORT, restart = true, log = () 
   }
 
   // The archive can only be replaced while the app is not holding it open.
-  const guard = applyGuard(install);
-  if (guard.changed) log(`patched app.asar for v${install.version}`);
+  const applied = applyGuard(install);
+  if (applied.changed) log(`patched app.asar for v${install.version}`);
 
   launch(port, install);
   const ready = await waitForCdp(port);
   return {
+    transport: 'cdp',
     port,
     restarted: true,
     install,
@@ -200,14 +347,50 @@ export async function ensureCdp({ port = DEFAULT_PORT, restart = true, log = () 
   };
 }
 
+export const ensureCdp = ensureDriver;
+
 export async function setup({ port = DEFAULT_PORT, log = () => {} } = {}) {
   const install = resolveInstall();
+  const guard = guardStatus(install);
+  const transport = resolveTransport(install, guard);
+
+  if (transport === 'uia') {
+    await ensureCleanAsarForIntegrity(install, guard, log);
+    const liveAuth = await getUiaAuthState();
+    if (liveAuth.state === 'signed-in' || liveAuth.state === 'sign-in-required') {
+      return {
+        transport: 'uia',
+        port,
+        install,
+        guard: guardStatus(install),
+        auth: liveAuth.state,
+        url: liveAuth.url,
+      };
+    }
+    if (await isRunning()) {
+      await quitApp();
+    }
+    launchUia(install);
+    const ready = await waitForUia();
+    return {
+      transport: 'uia',
+      port,
+      install,
+      guard: guardStatus(install),
+      auth: ready.auth,
+      url: ready.url,
+    };
+  }
+
+  if (guard.integrityProtected || guard.state === 'unknown') {
+    applyGuard(install);
+  }
   if (!(await isCdpAlive(port))) await assertPortAvailable(port);
   await quitApp();
-  const guard = applyGuard(install);
+  const applied = applyGuard(install);
   launch(port, install);
   const ready = await waitForCdp(port);
-  return { port, install, guard, auth: ready.auth, url: ready.target?.url || null };
+  return { transport: 'cdp', port, install, guard: applied, auth: ready.auth, url: ready.target?.url || null };
 }
 
 export async function restore({ port = DEFAULT_PORT, restart = true, log = () => {} } = {}) {
@@ -216,7 +399,7 @@ export async function restore({ port = DEFAULT_PORT, restart = true, log = () =>
   const result = restoreGuard(install);
   if (restart) {
     spawn(install.launcherExe, [], { cwd: install.root, detached: true, stdio: 'ignore' }).unref();
-    log('restored original app.asar and restarted Gemini normally');
+    log(result.changed ? 'restored original app.asar and restarted Gemini normally' : 'restarted Gemini normally');
   }
   return { ...result, port };
 }

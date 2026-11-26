@@ -1,6 +1,15 @@
 import path from 'node:path';
-import { DEFAULT_PORT, ensureCdp, isCdpAlive, isRunning, restore, setup } from './app.js';
-import { GeminiApp } from './gemini.js';
+import {
+  DEFAULT_PORT,
+  createDriver,
+  ensureDriver,
+  isCdpAlive,
+  isRunning,
+  isUiaAlive,
+  resolveTransport,
+  restore,
+  setup,
+} from './app.js';
 import { guardStatus } from './guard.js';
 import { McpServer } from './mcp.js';
 import { pacingInfo } from './pacing.js';
@@ -87,7 +96,12 @@ export async function main(argv = process.argv.slice(2)) {
     return;
   }
 
-  const app = new GeminiApp({ port, log });
+  let app = null;
+  const connect = async () => {
+    const session = await ensureDriver({ port, log });
+    if (!app) app = createDriver({ transport: session.transport, port, log });
+    return app;
+  };
 
   try {
     switch (command) {
@@ -97,9 +111,11 @@ export async function main(argv = process.argv.slice(2)) {
           `${JSON.stringify(
             {
               ok: true,
-              port,
+              transport: result.transport,
+              port: result.transport === 'cdp' ? port : undefined,
               version: result.install.version,
               patched: result.guard.state,
+              integrityProtected: result.guard.integrityProtected,
               auth: result.auth || 'unknown',
               asar: result.install.asarPath,
             },
@@ -119,16 +135,25 @@ export async function main(argv = process.argv.slice(2)) {
       case 'status': {
         const install = resolveInstall();
         const guard = guardStatus(install);
+        const transport = resolveTransport(install, guard);
+        const running = await isRunning();
+        const cdp = transport === 'cdp' ? await isCdpAlive(port) : false;
+        const uia = running ? await isUiaAlive() : false;
+        const activeTransport = cdp ? 'cdp' : (uia ? 'uia' : transport);
         const status = {
           installedVersion: install.version,
           installRoot: install.root,
+          transport: activeTransport,
+          integrityProtected: guard.integrityProtected,
           guardState: guard.state,
-          running: await isRunning(),
-          cdp: await isCdpAlive(port),
+          running,
+          cdp,
+          uia,
           port,
           pacing: pacingInfo(),
         };
-        if (status.cdp) {
+        if (cdp || uia) {
+          app = createDriver({ transport: cdp ? 'cdp' : 'uia', port, log });
           const auth = await app.authStatus().catch((error) => ({ state: 'unknown', hint: error.message }));
           status.auth = {
             state: auth.state,
@@ -142,6 +167,7 @@ export async function main(argv = process.argv.slice(2)) {
               status.page = {
                 url: snap.url,
                 conversationId: snap.conversationId,
+                notebookId: snap.notebookId,
                 model: snap.model,
                 mode: snap.mode,
                 modeOptions: snap.modeOptions,
@@ -156,8 +182,8 @@ export async function main(argv = process.argv.slice(2)) {
       }
 
       case 'login': {
-        await ensureCdp({ port, log });
-        const result = await app.login({ timeoutMs: Number(flags.timeout || 300000) });
+        const driver = await connect();
+        const result = await driver.login({ timeoutMs: Number(flags.timeout || 300000) });
         process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
         if (!result.signedIn) process.exitCode = 2;
         return;
@@ -165,9 +191,9 @@ export async function main(argv = process.argv.slice(2)) {
 
       case 'mode': {
         const mode = positional[0];
-        await ensureCdp({ port, log });
+        const driver = await connect();
         if (!mode) {
-          const snap = await app.snapshot();
+          const snap = await driver.snapshot();
           process.stdout.write(
             `${JSON.stringify(
               {
@@ -182,17 +208,17 @@ export async function main(argv = process.argv.slice(2)) {
             )}\n`,
           );
         } else {
-          const result = await app.setMode(mode);
+          const result = await driver.setMode(mode);
           process.stdout.write(`${JSON.stringify({ ok: true, ...result }, null, 2)}\n`);
         }
         return;
       }
 
       case 'model': {
-        await ensureCdp({ port, log });
+        const driver = await connect();
         const name = positional[0];
         if (!name) {
-          const result = await app.models();
+          const result = await driver.models();
           if (flags.json) {
             process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
           } else {
@@ -205,26 +231,26 @@ export async function main(argv = process.argv.slice(2)) {
             }
           }
         } else {
-          const result = await app.setModel(name);
+          const result = await driver.setModel(name);
           process.stdout.write(`${JSON.stringify({ ok: true, ...result }, null, 2)}\n`);
         }
         return;
       }
 
       case 'thinking': {
-        await ensureCdp({ port, log });
+        const driver = await connect();
         const level = positional[0];
         if (!level) {
-          process.stdout.write(`${JSON.stringify(await app.thinking(), null, 2)}\n`);
+          process.stdout.write(`${JSON.stringify(await driver.thinking(), null, 2)}\n`);
         } else {
-          process.stdout.write(`${JSON.stringify({ ok: true, ...(await app.setThinking(level)) }, null, 2)}\n`);
+          process.stdout.write(`${JSON.stringify({ ok: true, ...(await driver.setThinking(level)) }, null, 2)}\n`);
         }
         return;
       }
 
       case 'tools': {
-        await ensureCdp({ port, log });
-        const result = await app.tools();
+        const driver = await connect();
+        const result = await driver.tools();
         if (flags.json) {
           process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
         } else {
@@ -245,23 +271,23 @@ export async function main(argv = process.argv.slice(2)) {
         if (!name) throw new Error('Missing tool name. Usage: gemini-app-driver tool "Create image" [on|off]');
         const desired = (positional[1] || 'on').toLowerCase();
         const enabled = !['off', 'false', '0', 'disable', 'disabled'].includes(desired);
-        await ensureCdp({ port, log });
-        process.stdout.write(`${JSON.stringify(await app.setTool(name, enabled), null, 2)}\n`);
+        const driver = await connect();
+        process.stdout.write(`${JSON.stringify(await driver.setTool(name, enabled), null, 2)}\n`);
         return;
       }
 
       case 'attach': {
         if (positional.length === 0) throw new Error('Missing file paths. Usage: gemini-app-driver attach <path...>');
-        await ensureCdp({ port, log });
-        process.stdout.write(`${JSON.stringify(await app.attach(positional), null, 2)}\n`);
+        const driver = await connect();
+        process.stdout.write(`${JSON.stringify(await driver.attach(positional), null, 2)}\n`);
         return;
       }
 
       case 'ask': {
         const prompt = positional.join(' ').trim();
         if (!prompt) throw new Error('Missing prompt. Usage: gemini-app-driver ask "..."');
-        await ensureCdp({ port, log });
-        const result = await app.ask(prompt, {
+        const driver = await connect();
+        const result = await driver.ask(prompt, {
           newChat: Boolean(flags['new-chat']),
           mode: flags.mode,
           thinking: flags.thinking,
@@ -273,34 +299,46 @@ export async function main(argv = process.argv.slice(2)) {
           process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
         } else {
           process.stdout.write(`${result.text}\n`);
+          for (const img of result.imageDetails || []) {
+            process.stdout.write(`[image] ${img.alt || 'image'}${img.path ? ` -> ${img.path}` : ''}\n`);
+          }
+          if (result.citations?.length) {
+            process.stdout.write(`[sources] ${result.citations.join(', ')}\n`);
+          }
           if (result.timedOut) log('response still streaming at timeout; text above is partial');
         }
         return;
       }
 
       case 'read': {
-        await ensureCdp({ port, log });
-        const transcript = await app.transcript();
+        const driver = await connect();
+        const transcript = await driver.transcript();
         if (flags.json) {
           process.stdout.write(`${JSON.stringify(transcript, null, 2)}\n`);
         } else {
           for (const message of transcript.messages) {
             process.stdout.write(`\n[${message.role}]\n${message.text}\n`);
+            for (const img of message.imageDetails || []) {
+              process.stdout.write(`[image] ${img.alt || 'image'}${img.path ? ` -> ${img.path}` : ''}\n`);
+            }
+            if (message.citations?.length) {
+              process.stdout.write(`[sources] ${message.citations.join(', ')}\n`);
+            }
           }
         }
         return;
       }
 
       case 'new-chat': {
-        await ensureCdp({ port, log });
-        const result = await app.newChat({ mode: flags.mode });
+        const driver = await connect();
+        const result = await driver.newChat({ mode: flags.mode });
         process.stdout.write(`${JSON.stringify({ ok: true, ...result }, null, 2)}\n`);
         return;
       }
 
       case 'conversations': {
-        await ensureCdp({ port, log });
-        const result = await app.conversations({ limit: Number(flags.limit || 50) });
+        const driver = await connect();
+        const result = await driver.conversations({ limit: Number(flags.limit || 50) });
         if (flags.json) {
           process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
         } else {
@@ -312,8 +350,8 @@ export async function main(argv = process.argv.slice(2)) {
       }
 
       case 'notebooks': {
-        await ensureCdp({ port, log });
-        const result = await app.notebooks({ limit: Number(flags.limit || 50) });
+        const driver = await connect();
+        const result = await driver.notebooks({ limit: Number(flags.limit || 50) });
         if (flags.json) {
           process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
         } else {
@@ -328,14 +366,14 @@ export async function main(argv = process.argv.slice(2)) {
       case 'open-notebook': {
         const query = positional.join(' ').trim();
         if (!query) throw new Error('Missing notebook id or title.');
-        await ensureCdp({ port, log });
-        process.stdout.write(`${JSON.stringify(await app.openNotebook(query), null, 2)}\n`);
+        const driver = await connect();
+        process.stdout.write(`${JSON.stringify(await driver.openNotebook(query), null, 2)}\n`);
         return;
       }
 
       case 'notebook-chats': {
-        await ensureCdp({ port, log });
-        const result = await app.notebookChats();
+        const driver = await connect();
+        const result = await driver.notebookChats();
         if (flags.json) {
           process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
         } else {
@@ -349,52 +387,52 @@ export async function main(argv = process.argv.slice(2)) {
       case 'open-notebook-chat': {
         const title = positional.join(' ').trim();
         if (!title) throw new Error('Missing notebook chat title.');
-        await ensureCdp({ port, log });
-        process.stdout.write(`${JSON.stringify(await app.openNotebookChat(title), null, 2)}\n`);
+        const driver = await connect();
+        process.stdout.write(`${JSON.stringify(await driver.openNotebookChat(title), null, 2)}\n`);
         return;
       }
 
       case 'new-notebook': {
         const name = positional.join(' ').trim();
         if (!name) throw new Error('Missing notebook name.');
-        await ensureCdp({ port, log });
-        process.stdout.write(`${JSON.stringify(await app.newNotebook(name), null, 2)}\n`);
+        const driver = await connect();
+        process.stdout.write(`${JSON.stringify(await driver.newNotebook(name), null, 2)}\n`);
         return;
       }
 
       case 'rename-notebook': {
         const name = positional.join(' ').trim();
         if (!name) throw new Error('Missing new notebook name.');
-        await ensureCdp({ port, log });
-        process.stdout.write(`${JSON.stringify(await app.renameNotebook(name), null, 2)}\n`);
+        const driver = await connect();
+        process.stdout.write(`${JSON.stringify(await driver.renameNotebook(name), null, 2)}\n`);
         return;
       }
 
       case 'delete-notebook': {
-        await ensureCdp({ port, log });
-        process.stdout.write(`${JSON.stringify(await app.deleteNotebook(), null, 2)}\n`);
+        const driver = await connect();
+        process.stdout.write(`${JSON.stringify(await driver.deleteNotebook(), null, 2)}\n`);
         return;
       }
 
       case 'open': {
         const query = positional.join(' ').trim();
         if (!query) throw new Error('Missing conversation id or title.');
-        await ensureCdp({ port, log });
-        const result = await app.openConversation(query);
+        const driver = await connect();
+        const result = await driver.openConversation(query);
         process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
         return;
       }
 
       case 'stop': {
-        await ensureCdp({ port, log });
-        process.stdout.write(`${JSON.stringify(await app.stop(), null, 2)}\n`);
+        const driver = await connect();
+        process.stdout.write(`${JSON.stringify(await driver.stop(), null, 2)}\n`);
         return;
       }
 
       case 'screenshot': {
-        await ensureCdp({ port, log });
+        const driver = await connect();
         const target = positional[0] || path.join(process.cwd(), 'screenshots', `gemini-${stamp()}.png`);
-        const saved = await app.screenshotTo(target);
+        const saved = await driver.screenshotTo(target);
         process.stdout.write(`${saved.path}\n`);
         return;
       }
@@ -403,6 +441,6 @@ export async function main(argv = process.argv.slice(2)) {
         throw new Error(`Unknown command: ${command}\n\n${HELP}`);
     }
   } finally {
-    app.dispose();
+    if (app) app.dispose();
   }
 }

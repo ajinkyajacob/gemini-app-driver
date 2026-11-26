@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const stateDir = process.env.GEMINI_DRIVER_STATE_DIR
+export const stateDir = process.env.GEMINI_DRIVER_STATE_DIR
   || path.join(process.env.LOCALAPPDATA || os.homedir(), 'gemini-driver');
 const lockPath = path.join(stateDir, 'action.lock');
 const statePath = path.join(stateDir, 'state.json');

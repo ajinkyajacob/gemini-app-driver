@@ -1,5 +1,15 @@
-import { DEFAULT_PORT, ensureCdp, isCdpAlive, isRunning, restore, setup } from './app.js';
-import { GeminiApp } from './gemini.js';
+import fs from 'node:fs';
+import {
+  DEFAULT_PORT,
+  createDriver,
+  ensureDriver,
+  isCdpAlive,
+  isRunning,
+  isUiaAlive,
+  resolveTransport,
+  restore,
+  setup,
+} from './app.js';
 import { guardStatus } from './guard.js';
 import { pacingInfo } from './pacing.js';
 import { resolveInstall } from './paths.js';
@@ -259,12 +269,36 @@ function jsonText(value) {
   return JSON.stringify(value, null, 2);
 }
 
+function imageBlocksFromDetails(details) {
+  const blocks = [];
+  for (const img of details || []) {
+    if (img?.path && fs.existsSync(img.path)) {
+      blocks.push({ type: 'image', data: fs.readFileSync(img.path).toString('base64'), mimeType: 'image/png' });
+    }
+  }
+  return blocks;
+}
+
 export class McpServer {
   constructor({ port = DEFAULT_PORT, log = (line) => process.stderr.write(`${line}\n`) } = {}) {
     this.port = port;
     this.log = log;
-    this.app = new GeminiApp({ port, log });
+    this.drivers = new Map();
     this.queue = Promise.resolve();
+    this.inFlight = new Set();
+    this.stdinEnded = false;
+  }
+
+  getDriver(transport) {
+    if (!this.drivers.has(transport)) {
+      this.drivers.set(transport, createDriver({ transport, port: this.port, log: this.log }));
+    }
+    return this.drivers.get(transport);
+  }
+
+  disposeDrivers() {
+    for (const driver of this.drivers.values()) driver.dispose();
+    this.drivers.clear();
   }
 
   enqueue(task) {
@@ -276,20 +310,27 @@ export class McpServer {
   async status() {
     const install = resolveInstall();
     const guard = guardStatus(install);
+    const transport = resolveTransport(install, guard);
     const running = await isRunning();
-    const cdp = await isCdpAlive(this.port);
+    const cdp = transport === 'cdp' ? await isCdpAlive(this.port) : false;
+    const uia = running ? await isUiaAlive() : false;
+    const activeTransport = cdp ? 'cdp' : (uia ? 'uia' : transport);
     const base = {
       installedVersion: install.version,
       installRoot: install.root,
+      transport: activeTransport,
+      integrityProtected: guard.integrityProtected,
       patched: guard.state === 'patched',
       guardState: guard.state,
       running,
       cdp,
+      uia,
       port: this.port,
       pacing: pacingInfo(),
     };
-    if (!cdp) return base;
-    const auth = await this.app.authStatus().catch((error) => ({ state: 'unknown', hint: error.message }));
+    if (!cdp && !uia) return base;
+    const app = this.getDriver(cdp ? 'cdp' : 'uia');
+    const auth = await app.authStatus().catch((error) => ({ state: 'unknown', hint: error.message }));
     const result = {
       ...base,
       auth: {
@@ -301,10 +342,11 @@ export class McpServer {
     };
     if (auth.state !== 'signed-in') return result;
     try {
-      const snap = await this.app.snapshot();
+      const snap = await app.snapshot();
       result.page = {
         url: snap.url,
         conversationId: snap.conversationId,
+        notebookId: snap.notebookId,
         model: snap.model,
         mode: snap.mode,
         modeOptions: snap.modeOptions,
@@ -319,8 +361,8 @@ export class McpServer {
   }
 
   async ensure({ restart = true } = {}) {
-    const result = await ensureCdp({ port: this.port, restart, log: this.log });
-    return result;
+    const result = await ensureDriver({ port: this.port, restart, log: this.log });
+    return this.getDriver(result.transport);
   }
 
   async callTool(name, args = {}) {
@@ -330,18 +372,20 @@ export class McpServer {
 
       case 'gemini_setup': {
         const port = Number(args.port || this.port);
-        const result = await setup({ port });
+        const result = await setup({ port, log: this.log });
         this.port = port;
-        this.app.port = port;
-        const snap = await this.app.snapshot().catch(() => null);
+        const app = this.getDriver(result.transport);
+        const snap = await app.snapshot().catch(() => null);
         return {
           content: [
             {
               type: 'text',
               text: jsonText({
                 ok: true,
-                port,
+                transport: result.transport,
+                port: result.transport === 'cdp' ? port : undefined,
                 patched: result.guard.state === 'patched',
+                integrityProtected: result.guard.integrityProtected,
                 version: result.install.version,
                 auth: result.auth || 'unknown',
                 page: snap ? { url: snap.url, conversationId: snap.conversationId, model: snap.model } : null,
@@ -352,24 +396,24 @@ export class McpServer {
       }
 
       case 'gemini_restore': {
-        const result = await restore({ port: this.port });
+        const result = await restore({ port: this.port, log: this.log });
         return {
           content: [
-            { type: 'text', text: jsonText({ ok: true, restored: result.changed, state: result.state, note: 'Gemini restarted without the DevTools port.' }) },
+            { type: 'text', text: jsonText({ ok: true, restored: result.changed, state: result.state, note: 'Gemini restarted normally.' }) },
           ],
         };
       }
 
       case 'gemini_login': {
-        await this.ensure();
-        const result = await this.app.login({ timeoutMs: Number(args.timeout_ms || 300000) });
+        const app = await this.ensure();
+        const result = await app.login({ timeoutMs: Number(args.timeout_ms || 300000) });
         return { content: [{ type: 'text', text: jsonText(result) }] };
       }
 
       case 'gemini_ask': {
         if (!args.prompt || typeof args.prompt !== 'string') throw new Error('prompt is required');
-        await this.ensure();
-        const result = await this.app.ask(args.prompt, {
+        const app = await this.ensure();
+        const result = await app.ask(args.prompt, {
           newChat: Boolean(args.new_chat),
           mode: args.mode,
           thinking: args.thinking,
@@ -377,67 +421,69 @@ export class McpServer {
           attachments: Array.isArray(args.attachments) ? args.attachments : undefined,
           timeoutMs: Number(args.timeout_ms || 180000),
         });
-        return {
-          content: [
-            {
-              type: 'text',
-              text: jsonText({
-                answer: result.text,
-                images: result.images || 0,
-                conversationId: result.conversationId,
-                url: result.url,
-                timedOut: result.timedOut,
-                stopped: result.stopped || undefined,
-              }),
-            },
-          ],
-        };
+        const content = [
+          {
+            type: 'text',
+            text: jsonText({
+              answer: result.text,
+              images: result.images || 0,
+              imageDetails: result.imageDetails?.length ? result.imageDetails : undefined,
+              citations: result.citations?.length ? result.citations : undefined,
+              conversationId: result.conversationId,
+              url: result.url,
+              timedOut: result.timedOut,
+              stopped: result.stopped || undefined,
+            }),
+          },
+          ...imageBlocksFromDetails(result.imageDetails),
+        ];
+        return { content };
       }
 
       case 'gemini_model': {
-        await this.ensure();
+        const app = await this.ensure();
         if (!args.model) {
-          const result = await this.app.models();
+          const result = await app.models();
           return { content: [{ type: 'text', text: jsonText(result) }] };
         }
-        const result = await this.app.setModel(args.model);
+        const result = await app.setModel(args.model);
         return { content: [{ type: 'text', text: jsonText({ ok: true, ...result }) }] };
       }
 
       case 'gemini_thinking': {
-        await this.ensure();
+        const app = await this.ensure();
         if (!args.level) {
-          const result = await this.app.thinking();
+          const result = await app.thinking();
           return { content: [{ type: 'text', text: jsonText(result) }] };
         }
-        const result = await this.app.setThinking(args.level);
+        const result = await app.setThinking(args.level);
         return { content: [{ type: 'text', text: jsonText({ ok: true, ...result }) }] };
       }
 
       case 'gemini_tools': {
-        await this.ensure();
-        const result = await this.app.tools();
+        const app = await this.ensure();
+        const result = await app.tools();
         return { content: [{ type: 'text', text: jsonText(result) }] };
       }
 
       case 'gemini_tool': {
         if (!args.tool) throw new Error('tool is required');
-        await this.ensure();
-        const result = await this.app.setTool(args.tool, args.enabled !== false);
+        const app = await this.ensure();
+        const result = await app.setTool(args.tool, args.enabled !== false);
         return { content: [{ type: 'text', text: jsonText({ ok: true, ...result }) }] };
       }
 
       case 'gemini_attach': {
         if (!Array.isArray(args.paths) || args.paths.length === 0) throw new Error('paths is required');
-        await this.ensure();
-        const result = await this.app.attach(args.paths);
+        const app = await this.ensure();
+        const result = await app.attach(args.paths);
         return { content: [{ type: 'text', text: jsonText({ ok: true, ...result }) }] };
       }
 
       case 'gemini_mode': {
-        await this.ensure();
+        const app = await this.ensure();
         if (!args.mode) {
-          const snap = await this.app.snapshot();
+          const snap = await app.snapshot();
           return {
             content: [
               {
@@ -453,92 +499,98 @@ export class McpServer {
             ],
           };
         }
-        const result = await this.app.setMode(args.mode);
+        const result = await app.setMode(args.mode);
         return { content: [{ type: 'text', text: jsonText({ ok: true, ...result }) }] };
       }
 
       case 'gemini_read': {
-        await this.ensure();
-        const transcript = await this.app.transcript();
-        return { content: [{ type: 'text', text: jsonText(transcript) }] };
+        const app = await this.ensure();
+        const transcript = await app.transcript();
+        const last = transcript.messages?.[transcript.messages.length - 1];
+        return {
+          content: [
+            { type: 'text', text: jsonText(transcript) },
+            ...imageBlocksFromDetails(last?.imageDetails),
+          ],
+        };
       }
 
       case 'gemini_new_chat': {
-        await this.ensure();
-        const result = await this.app.newChat({ mode: args.mode });
+        const app = await this.ensure();
+        const result = await app.newChat({ mode: args.mode });
         return { content: [{ type: 'text', text: jsonText({ ok: true, ...result }) }] };
       }
 
       case 'gemini_notebooks': {
-        await this.ensure();
-        const result = await this.app.notebooks({ limit: Number(args.limit || 50) });
+        const app = await this.ensure();
+        const result = await app.notebooks({ limit: Number(args.limit || 50) });
         return { content: [{ type: 'text', text: jsonText(result) }] };
       }
 
       case 'gemini_open_notebook': {
         if (!args.notebook) throw new Error('notebook is required');
-        await this.ensure();
-        const result = await this.app.openNotebook(args.notebook);
+        const app = await this.ensure();
+        const result = await app.openNotebook(args.notebook);
         return { content: [{ type: 'text', text: jsonText(result) }] };
       }
 
       case 'gemini_notebook_chats': {
-        await this.ensure();
-        const result = await this.app.notebookChats();
+        const app = await this.ensure();
+        const result = await app.notebookChats();
         return { content: [{ type: 'text', text: jsonText(result) }] };
       }
 
       case 'gemini_open_notebook_chat': {
         if (!args.title) throw new Error('title is required');
-        await this.ensure();
-        const result = await this.app.openNotebookChat(args.title);
+        const app = await this.ensure();
+        const result = await app.openNotebookChat(args.title);
         return { content: [{ type: 'text', text: jsonText(result) }] };
       }
 
       case 'gemini_new_notebook': {
         if (!args.name) throw new Error('name is required');
-        await this.ensure();
-        const result = await this.app.newNotebook(args.name);
+        const app = await this.ensure();
+        const result = await app.newNotebook(args.name);
         return { content: [{ type: 'text', text: jsonText({ ok: true, ...result }) }] };
       }
 
       case 'gemini_rename_notebook': {
         if (!args.name) throw new Error('name is required');
-        await this.ensure();
-        const result = await this.app.renameNotebook(args.name);
+        const app = await this.ensure();
+        const result = await app.renameNotebook(args.name);
         return { content: [{ type: 'text', text: jsonText({ ok: true, ...result }) }] };
       }
 
       case 'gemini_delete_notebook': {
-        await this.ensure();
-        const result = await this.app.deleteNotebook();
+        const app = await this.ensure();
+        const result = await app.deleteNotebook();
         return { content: [{ type: 'text', text: jsonText(result) }] };
       }
 
       case 'gemini_conversations': {
-        await this.ensure();
-        const result = await this.app.conversations({ limit: Number(args.limit || 50) });
+        const app = await this.ensure();
+        const result = await app.conversations({ limit: Number(args.limit || 50) });
         return { content: [{ type: 'text', text: jsonText(result) }] };
       }
 
       case 'gemini_open': {
         if (!args.conversation) throw new Error('conversation is required');
-        await this.ensure();
-        const result = await this.app.openConversation(args.conversation);
+        const app = await this.ensure();
+        const result = await app.openConversation(args.conversation);
         return { content: [{ type: 'text', text: jsonText(result) }] };
       }
 
       case 'gemini_stop': {
-        await this.ensure();
-        const result = await this.app.stop();
+        const app = await this.ensure();
+        const result = await app.stop();
         return { content: [{ type: 'text', text: jsonText(result) }] };
       }
 
       case 'gemini_screenshot': {
-        await this.ensure();
+        const app = await this.ensure();
         if (args.path) {
-          const saved = await this.app.screenshotTo(args.path);
-          const buffer = await this.app.screenshotBuffer();
+          const saved = await app.screenshotTo(args.path);
+          const buffer = await app.screenshotBuffer();
           return {
             content: [
               { type: 'image', data: buffer.toString('base64'), mimeType: 'image/png' },
@@ -546,7 +598,7 @@ export class McpServer {
             ],
           };
         }
-        const buffer = await this.app.screenshotBuffer();
+        const buffer = await app.screenshotBuffer();
         return {
           content: [
             { type: 'image', data: buffer.toString('base64'), mimeType: 'image/png' },
@@ -601,8 +653,11 @@ export class McpServer {
       }
     });
     process.stdin.on('end', () => {
-      this.app.dispose();
-      process.exit(0);
+      this.stdinEnded = true;
+      if (this.inFlight.size === 0) {
+        this.disposeDrivers();
+        process.exit(0);
+      }
     });
   }
 
@@ -618,7 +673,7 @@ export class McpServer {
       Promise.resolve(this.handleRequest(message)).catch(() => {});
       return;
     }
-    Promise.resolve()
+    const p = Promise.resolve()
       .then(() => this.handleRequest(message))
       .then((result) => {
         if (result !== undefined) this.write({ jsonrpc: '2.0', id: message.id, result });
@@ -629,7 +684,15 @@ export class McpServer {
           id: message.id,
           error: { code: error.code || -32603, message: error.message || String(error) },
         });
+      })
+      .finally(() => {
+        this.inFlight.delete(p);
+        if (this.stdinEnded && this.inFlight.size === 0) {
+          this.disposeDrivers();
+          process.exit(0);
+        }
       });
+    this.inFlight.add(p);
   }
 
   write(payload) {

@@ -16,27 +16,29 @@ Pages and rebuilt on every push.
 
 ## Why this works
 
-The Gemini Windows app is Electron (v1.18.0, Chromium 152). It checks its own
-command line and refuses to start if a debugging switch such as
-`--remote-debugging-port` is present. The check is a single boolean in the
-bundled `main.js`:
+The Gemini Windows app is Electron. It checks its own command line and refuses to
+start if a debugging switch such as `--remote-debugging-port` is present:
 
 ```js
-var Pg = wg(h.app.isPackaged && P!=="dev", process.argv, process.execArgv);
-Pg ? (log + app.exit(1)) : start()
+var X = guard(app.isPackaged && ENV!=="dev", process.argv, process.execArgv);
+X ? (log + app.exit(1)) : start()
 ```
 
-`setup` flips that argument to `false` with a byte-for-byte, same-length patch
-inside `app.asar` (so the archive's header and integrity hashes stay valid), then
-starts the app with the DevTools port. The patch matches the *shape* of the
-check rather than symbol names, so it survived the 1.18 → 1.19 rename. The
-original archive is kept next to it as `app.asar.driver-backup`, and `restore`
-puts it back.
+Depending on the installed Gemini version, the driver automatically selects the
+appropriate transport:
 
-The driver then attaches to the `https://gemini.google.com/app` target and works
-through the page's own DOM (composer, send button, `user-query` / `model-response`
-elements). It enables CDP focus emulation so answers render even when the app
-window is minimized or behind other windows, without stealing your focus.
+- **Gemini 1.21.1+ (ASAR integrity enabled — Windows UI Automation mode):**
+  `Gemini.exe` embeds an `ElectronAsar` integrity manifest and validates SHA-256
+  hashes of `app.asar` at startup, so `app.asar` cannot be modified. The driver
+  detects ASAR integrity automatically, leaves `app.asar` completely untouched,
+  and drives the running app through **Windows UI Automation (UIA)** via a tiny
+  on-demand compiled .NET helper (`src/uia/GeminiUiaHelper.cs`, compiled once with
+  Windows' built-in `csc.exe`) and launches with `--force-renderer-accessibility`
+  when starting the app.
+- **Older builds without ASAR integrity (1.18–1.19 — CDP mode):** `setup` flips
+  the guard argument to `false` with a byte-for-byte, same-length patch inside
+  `app.asar` (backup kept as `app.asar.driver-backup`, restored via `restore`),
+  then attaches over the Chrome DevTools Protocol with focus emulation enabled.
 
 ## Requirements
 
@@ -318,10 +320,13 @@ driver refuses to send instead of pushing through.
 | File | Purpose |
 | --- | --- |
 | `src/paths.js` | Finds the newest `app-<version>` install, `app.asar`, launcher |
-| `src/guard.js` | Same-size patch/restore of the DevTools-switch check, with backup |
-| `src/app.js` | Quit/launch Gemini with the debug port, wait for CDP, orchestrate setup/restore |
+| `src/guard.js` | Detects ASAR integrity validation; same-size patch/restore on legacy builds |
+| `src/app.js` | Selects UIA vs CDP transport, manages Gemini lifecycle, setup/restore |
 | `src/cdp.js` | Dependency-free CDP WebSocket client (evaluate, navigate, screenshot) |
-| `src/gemini.js` | High-level operations: prompt, send, wait, transcript, conversations, stop |
+| `src/gemini.js` | CDP-backed high-level operations |
+| `src/uia/GeminiUiaHelper.cs` | C# Windows UI Automation + `PrintWindow` bridge (compiled on-demand via `csc.exe`) |
+| `src/uia-client.js` | On-demand compiler and JSON-lines stdio client for `GeminiUiaHelper.exe` |
+| `src/uia-gemini.js` | UIA-backed high-level operations for integrity-protected Gemini builds |
 | `src/mcp.js` | MCP stdio server and tool handlers |
 | `src/cli.js` | CLI commands |
 | `bin/gemini-app-driver.js` | Entry point |
@@ -339,7 +344,8 @@ Operational notes:
 
 ## Environment
 
-- `GEMINI_DRIVER_PORT` — DevTools port (default `9333`).
+- `GEMINI_DRIVER_MODE` — transport mode: `auto` (default, selects `uia` on integrity-protected builds), `uia`, or `cdp`.
+- `GEMINI_DRIVER_PORT` — DevTools port in CDP mode (default `9333`).
 - `GEMINI_DRIVER_HUMANIZE` — `0` disables pacing (not recommended).
 - `GEMINI_DRIVER_MIN_GAP_MS` — minimum gap between prompts (default `30000`).
 - `GEMINI_DRIVER_MAX_PER_HOUR` — prompt budget per rolling hour (default `20`).
