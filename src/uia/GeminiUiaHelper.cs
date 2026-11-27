@@ -798,10 +798,50 @@ namespace GeminiDriverUia
             AutomationElement doc = RequireGeminiDoc();
             AutomationElement edit = FindEdit(doc);
             if (edit == null) throw new Exception("Gemini prompt editor was not found.");
+            string initialCls = SafeClass(edit);
+            if (string.IsNullOrEmpty(text) && initialCls.Contains("ql-blank"))
+            {
+                return new Dictionary<string, object>
+                {
+                    { "editorText", "" },
+                    { "editorEmpty", true },
+                };
+            }
+
             SetValue(edit, text);
             Thread.Sleep(150);
-            string cls = edit.Current.ClassName ?? "";
+            string cls = SafeClass(edit);
             string val = cls.Contains("ql-blank") ? "" : (GetValue(edit) ?? "");
+
+            if (string.IsNullOrEmpty(text) && !cls.Contains("ql-blank") && !string.IsNullOrWhiteSpace(val))
+            {
+                for (int i = 0; i < 6; i++)
+                {
+                    Thread.Sleep(100);
+                    cls = SafeClass(edit);
+                    if (cls.Contains("ql-blank"))
+                    {
+                        val = "";
+                        break;
+                    }
+                    val = GetValue(edit) ?? "";
+                    if (string.IsNullOrWhiteSpace(val)) break;
+                }
+            }
+            else if (!string.IsNullOrEmpty(text) && (cls.Contains("ql-blank") || string.IsNullOrWhiteSpace(val)))
+            {
+                for (int i = 0; i < 8; i++)
+                {
+                    Thread.Sleep(100);
+                    cls = SafeClass(edit);
+                    if (!cls.Contains("ql-blank"))
+                    {
+                        val = GetValue(edit) ?? "";
+                        if (!string.IsNullOrWhiteSpace(val)) break;
+                    }
+                }
+            }
+
             return new Dictionary<string, object>
             {
                 { "editorText", val },
@@ -1369,14 +1409,23 @@ namespace GeminiDriverUia
             foreach (string filePath in paths)
             {
                 AutomationElement trigger = OpenToolsMenu(doc);
-                Thread.Sleep(350);
                 AutomationElement uploadItem = null;
-                foreach (AutomationElement mi in FindAllByControlType(doc, ControlType.MenuItem))
+                DateTime menuDeadline = DateTime.UtcNow.AddMilliseconds(2500);
+                while (DateTime.UtcNow < menuDeadline)
                 {
-                    if (SafeName(mi).StartsWith("Upload files", StringComparison.OrdinalIgnoreCase))
+                    Thread.Sleep(200);
+                    foreach (AutomationElement mi in FindAllByControlType(doc, ControlType.MenuItem))
                     {
-                        uploadItem = mi;
-                        break;
+                        if (SafeName(mi).StartsWith("Upload files", StringComparison.OrdinalIgnoreCase))
+                        {
+                            uploadItem = mi;
+                            break;
+                        }
+                    }
+                    if (uploadItem != null) break;
+                    if (FindFirstByControlType(doc, ControlType.Menu) == null)
+                    {
+                        trigger = OpenToolsMenu(doc);
                     }
                 }
                 if (uploadItem == null)
@@ -1390,6 +1439,12 @@ namespace GeminiDriverUia
                 if (dlg == null) throw new Exception("Windows file picker dialog did not appear.");
 
                 AutomationElement fileEdit = dlg.FindFirst(
+                    TreeScope.Descendants,
+                    new AndCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                        new PropertyCondition(AutomationElement.AutomationIdProperty, "1148")
+                    )
+                ) ?? dlg.FindFirst(
                     TreeScope.Descendants,
                     new PropertyCondition(AutomationElement.AutomationIdProperty, "1148")
                 );
@@ -1411,10 +1466,19 @@ namespace GeminiDriverUia
                 Invoke(openBtn);
 
                 DateTime closeDeadline = DateTime.UtcNow.AddMilliseconds(5000);
+                bool closed = false;
                 while (DateTime.UtcNow < closeDeadline)
                 {
-                    if (FindFileDialog(win) == null) break;
+                    if (FindFileDialog(win) == null)
+                    {
+                        closed = true;
+                        break;
+                    }
                     Thread.Sleep(150);
+                }
+                if (!closed)
+                {
+                    throw new Exception("Windows file picker dialog did not close for " + filePath);
                 }
                 Thread.Sleep(500);
             }
