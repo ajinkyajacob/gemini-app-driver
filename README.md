@@ -16,39 +16,46 @@ Pages and rebuilt on every push.
 
 ## Why this works
 
-The Gemini Windows app is Electron (v1.18.0, Chromium 152). It checks its own
-command line and refuses to start if a debugging switch such as
-`--remote-debugging-port` is present. The check is a single boolean in the
-bundled `main.js`:
+The Gemini Windows app is Electron (Chromium). Depending on the installed app version, the driver automatically chooses the right transport:
 
-```js
-var Pg = wg(h.app.isPackaged && P!=="dev", process.argv, process.execArgv);
-Pg ? (log + app.exit(1)) : start()
+- **Windows UI Automation (`uia`, default on integrity-protected `v1.21.1+`):** launches Gemini with `--force-renderer-accessibility` without modifying `app.asar` (checking PE `.rsrc` integrity metadata first), walks the Chromium UIA accessibility tree natively, handles `#32770` file upload dialogs, and captures window crops via Win32 `PrintWindow`.
+- **Chrome DevTools Protocol (`cdp`, legacy builds without ASAR integrity protection):** patches the single debugging-switch check byte-for-byte in `app.asar` (backing up `app.asar.driver-backup`) and attaches over WebSocket on `127.0.0.1:9333` with focus emulation enabled.
+
+## Implementations (Rust & Node.js)
+
+This branch includes a standalone native Windows **Rust binary** under `rust/` with full CLI and MCP JSON-RPC parity and zero runtime dependencies (`Node.js` or `csc.exe` not required at runtime).
+
+### Rust binary (recommended)
+
+- **Build prerequisite:** Rust toolchain (`cargo` / `rustc` 1.88+) targeting Windows.
+- **Build & test:**
+
+```powershell
+cargo test --manifest-path rust\Cargo.toml
+cargo build --release --manifest-path rust\Cargo.toml
 ```
 
-`setup` flips that argument to `false` with a byte-for-byte, same-length patch
-inside `app.asar` (so the archive's header and integrity hashes stay valid), then
-starts the app with the DevTools port. The patch matches the *shape* of the
-check rather than symbol names, so it survived the 1.18 → 1.19 rename. The
-original archive is kept next to it as `app.asar.driver-backup`, and `restore`
-puts it back.
+The release executable is built at `rust\target\release\gemini-app-driver.exe` and accepts the exact same subcommands, flags, JSON schemas, and MCP stdio protocol as `node bin\gemini-app-driver.js`.
 
-The driver then attaches to the `https://gemini.google.com/app` target and works
-through the page's own DOM (composer, send button, `user-query` / `model-response`
-elements). It enables CDP focus emulation so answers render even when the app
-window is minimized or behind other windows, without stealing your focus.
+### Node.js implementation (legacy / reference)
 
-## Requirements
-
-- Windows, Node.js 22+ (uses the built-in `fetch` and `WebSocket`).
+- Windows, Node.js 22+ (uses built-in `fetch` and `WebSocket`).
 - The Gemini desktop app installed and signed in.
-- Nothing to `npm install` — the driver has no dependencies.
+- Nothing to `npm install` — the Node driver has no npm dependencies.
 
 ## Quick start
 
 ```powershell
-cd C:\Users\ajink\.t3\projects\gemini-app-driver
+# Using the Rust binary
+.\rust\target\release\gemini-app-driver.exe setup
+.\rust\target\release\gemini-app-driver.exe status
+.\rust\target\release\gemini-app-driver.exe ask --new-chat "Reply with exactly: hello"
+.\rust\target\release\gemini-app-driver.exe mode task
+.\rust\target\release\gemini-app-driver.exe read
+```
 
+```powershell
+# Or using Node.js
 node bin\gemini-app-driver.js setup
 node bin\gemini-app-driver.js status
 node bin\gemini-app-driver.js ask --new-chat "Reply with exactly: hello"
@@ -119,15 +126,14 @@ empty answer with `"stopped": true` instead of hanging.
 node bin\gemini-app-driver.js mcp
 ```
 
-It speaks newline-delimited JSON-RPC 2.0 on stdio. Register it with any MCP
-client, for example:
+It speaks newline-delimited JSON-RPC 2.0 on stdio. Register either the standalone Rust binary or Node entry point with any MCP client, for example:
 
 ```json
 {
   "mcpServers": {
     "gemini-app": {
-      "command": "node",
-      "args": ["C:\\Users\\ajink\\.t3\\projects\\gemini-app-driver\\bin\\gemini-app-driver.js", "mcp"]
+      "command": "C:\\path\\to\\gemini-app-driver.exe",
+      "args": ["mcp"]
     }
   }
 }
