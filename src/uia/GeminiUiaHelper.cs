@@ -1528,11 +1528,18 @@ namespace GeminiDriverUia
 
         private static void EnsureSidebarOpen(AutomationElement doc)
         {
-            AutomationElement openBtn = FindButtonByName(doc, "Open sidebar");
-            if (openBtn != null && FindButtonByName(doc, "Close sidebar") == null)
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(5000);
+            while (DateTime.UtcNow < deadline)
             {
-                Invoke(openBtn);
-                Thread.Sleep(500);
+                if (FindButtonByName(doc, "Close sidebar") != null) return;
+                AutomationElement openBtn = FindButtonByName(doc, "Open sidebar");
+                if (openBtn != null)
+                {
+                    Invoke(openBtn);
+                    Thread.Sleep(500);
+                    return;
+                }
+                Thread.Sleep(250);
             }
         }
 
@@ -1550,6 +1557,69 @@ namespace GeminiDriverUia
             }
         }
 
+        private static bool ScrollSidebarAnchor(AutomationElement anchor)
+        {
+            if (anchor == null) return false;
+            bool scrolled = false;
+            object itemPat;
+            if (anchor.TryGetCurrentPattern(ScrollItemPattern.Pattern, out itemPat))
+            {
+                try
+                {
+                    ((ScrollItemPattern)itemPat).ScrollIntoView();
+                    scrolled = true;
+                }
+                catch { }
+            }
+            TreeWalker walker = TreeWalker.ControlViewWalker;
+            AutomationElement cur = anchor;
+            for (int i = 0; i < 8 && cur != null; i++)
+            {
+                AutomationElement parent = null;
+                try { parent = walker.GetParent(cur); } catch { break; }
+                if (parent == null) break;
+                object scrollPat;
+                if (parent.TryGetCurrentPattern(ScrollPattern.Pattern, out scrollPat))
+                {
+                    try
+                    {
+                        ScrollPattern sp = (ScrollPattern)scrollPat;
+                        if (sp.Current.VerticallyScrollable)
+                        {
+                            try { sp.SetScrollPercent(ScrollPattern.NoScroll, 100.0); scrolled = true; }
+                            catch
+                            {
+                                sp.Scroll(ScrollAmount.NoAmount, ScrollAmount.LargeIncrement);
+                                scrolled = true;
+                            }
+                            break;
+                        }
+                    }
+                    catch { }
+                }
+                cur = parent;
+            }
+            return scrolled;
+        }
+
+        private static void WaitForMoreConvLinks(AutomationElement doc, HashSet<string> prevSeen, int timeoutMs)
+        {
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            while (DateTime.UtcNow < deadline)
+            {
+                Thread.Sleep(200);
+                foreach (AutomationElement link in FindAllByControlType(doc, ControlType.Hyperlink))
+                {
+                    string val = GetValue(link) ?? "";
+                    Match m = Regex.Match(val, @"^https://gemini\.google\.com/app/([0-9a-f]+)", RegexOptions.IgnoreCase);
+                    if (m.Success && !prevSeen.Contains(m.Groups[1].Value) && !string.IsNullOrEmpty(SafeName(link).Trim()))
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+
         private static object OpConversations(int limit)
         {
             AutomationElement doc = RequireGeminiDoc();
@@ -1557,24 +1627,46 @@ namespace GeminiDriverUia
             WaitForSidebarLinks(doc, @"^https://gemini\.google\.com/app/[0-9a-f]+", 5000);
             List<object> items = new List<object>();
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (AutomationElement link in FindAllByControlType(doc, ControlType.Hyperlink))
+            int idleScrolls = 0;
+            DateTime deadline = DateTime.UtcNow.AddSeconds(180);
+
+            for (int pass = 0; pass < 200; pass++)
             {
-                string val = GetValue(link) ?? "";
-                Match m = Regex.Match(val, @"^https://gemini\.google\.com(/app/([0-9a-f]+))", RegexOptions.IgnoreCase);
-                if (!m.Success) continue;
-                string href = m.Groups[1].Value;
-                string id = m.Groups[2].Value;
-                if (seen.Contains(id)) continue;
-                string title = SafeName(link).Trim();
-                if (string.IsNullOrEmpty(title)) continue;
-                seen.Add(id);
-                items.Add(new Dictionary<string, object>
+                int added = 0;
+                AutomationElement lastLink = null;
+                foreach (AutomationElement link in FindAllByControlType(doc, ControlType.Hyperlink))
                 {
-                    { "id", id },
-                    { "title", title },
-                    { "href", href },
-                });
-                if (items.Count >= limit) break;
+                    string val = GetValue(link) ?? "";
+                    Match m = Regex.Match(val, @"^https://gemini\.google\.com(/app/([0-9a-f]+))", RegexOptions.IgnoreCase);
+                    if (!m.Success) continue;
+                    string href = m.Groups[1].Value;
+                    string id = m.Groups[2].Value;
+                    string title = SafeName(link).Trim();
+                    if (string.IsNullOrEmpty(title)) continue;
+                    lastLink = link;
+                    if (seen.Contains(id)) continue;
+                    seen.Add(id);
+                    items.Add(new Dictionary<string, object>
+                    {
+                        { "id", id },
+                        { "title", title },
+                        { "href", href },
+                    });
+                    added++;
+                    if (items.Count >= limit) break;
+                }
+                if (items.Count >= limit || DateTime.UtcNow >= deadline) break;
+                if (pass > 0 && added == 0)
+                {
+                    idleScrolls++;
+                    if (idleScrolls >= 3) break;
+                }
+                else
+                {
+                    idleScrolls = 0;
+                }
+                if (lastLink == null || !ScrollSidebarAnchor(lastLink)) break;
+                WaitForMoreConvLinks(doc, seen, 2200);
             }
             return new Dictionary<string, object> { { "conversations", items } };
         }
@@ -1585,23 +1677,52 @@ namespace GeminiDriverUia
             EnsureSidebarOpen(doc);
             WaitForSidebarLinks(doc, @"^https://gemini\.google\.com/app/[0-9a-f]+", 5000);
             string needle = (query ?? "").Trim().ToLowerInvariant();
+            bool isIdQuery = needle.Length >= 8 && Regex.IsMatch(needle, "^[0-9a-f]+$");
 
-            List<AutomationElement> candidates = new List<AutomationElement>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             List<string> sample = new List<string>();
             AutomationElement byId = null, exact = null, partial = null;
+            int idleScrolls = 0;
+            DateTime deadline = DateTime.UtcNow.AddSeconds(180);
 
-            foreach (AutomationElement link in FindAllByControlType(doc, ControlType.Hyperlink))
+            for (int pass = 0; pass < 200; pass++)
             {
-                string val = GetValue(link) ?? "";
-                Match m = Regex.Match(val, @"^https://gemini\.google\.com/app/([0-9a-f]+)", RegexOptions.IgnoreCase);
-                if (!m.Success) continue;
-                string id = m.Groups[1].Value;
-                string title = SafeName(link).Trim();
-                if (string.IsNullOrEmpty(title)) continue;
-                if (sample.Count < 10) sample.Add("- " + title + " (" + id + ")");
-                if (id.Equals(needle, StringComparison.OrdinalIgnoreCase)) byId = link;
-                else if (exact == null && title.Equals(needle, StringComparison.OrdinalIgnoreCase)) exact = link;
-                else if (partial == null && title.ToLowerInvariant().Contains(needle)) partial = link;
+                int added = 0;
+                AutomationElement lastLink = null;
+                foreach (AutomationElement link in FindAllByControlType(doc, ControlType.Hyperlink))
+                {
+                    string val = GetValue(link) ?? "";
+                    Match m = Regex.Match(val, @"^https://gemini\.google\.com/app/([0-9a-f]+)", RegexOptions.IgnoreCase);
+                    if (!m.Success) continue;
+                    string id = m.Groups[1].Value;
+                    string title = SafeName(link).Trim();
+                    if (string.IsNullOrEmpty(title)) continue;
+                    lastLink = link;
+                    if (seen.Add(id))
+                    {
+                        added++;
+                        if (sample.Count < 10) sample.Add("- " + title + " (" + id + ")");
+                    }
+                    if (id.Equals(needle, StringComparison.OrdinalIgnoreCase))
+                    {
+                        byId = link;
+                        break;
+                    }
+                    else if (exact == null && title.Equals(needle, StringComparison.OrdinalIgnoreCase)) exact = link;
+                    else if (partial == null && title.ToLowerInvariant().Contains(needle)) partial = link;
+                }
+                if (byId != null || (!isIdQuery && (exact != null || partial != null)) || DateTime.UtcNow >= deadline) break;
+                if (pass > 0 && added == 0)
+                {
+                    idleScrolls++;
+                    if (idleScrolls >= 3) break;
+                }
+                else
+                {
+                    idleScrolls = 0;
+                }
+                if (lastLink == null || !ScrollSidebarAnchor(lastLink)) break;
+                WaitForMoreConvLinks(doc, seen, 2200);
             }
 
             AutomationElement target = byId ?? exact ?? partial;
@@ -1643,6 +1764,7 @@ namespace GeminiDriverUia
         {
             AutomationElement doc = RequireGeminiDoc();
             EnsureSidebarOpen(doc);
+            WaitForSidebarLinks(doc, @"^https://gemini\.google\.com/app/[0-9a-f]+", 5000);
             EnsureNotebooksExpanded(doc);
             WaitForSidebarLinks(doc, @"^https://gemini\.google\.com/notebook/[0-9a-f-]{36}$", 4000);
 
@@ -1682,6 +1804,7 @@ namespace GeminiDriverUia
         {
             AutomationElement doc = RequireGeminiDoc();
             EnsureSidebarOpen(doc);
+            WaitForSidebarLinks(doc, @"^https://gemini\.google\.com/app/[0-9a-f]+", 5000);
             EnsureNotebooksExpanded(doc);
             WaitForSidebarLinks(doc, @"^https://gemini\.google\.com/notebook/[0-9a-f-]{36}$", 4000);
             string needle = (query ?? "").Trim().ToLowerInvariant();
@@ -1703,20 +1826,107 @@ namespace GeminiDriverUia
             }
 
             AutomationElement target = byId ?? exact ?? partial;
-            if (target == null)
+            if (target != null)
             {
-                throw new Exception("No notebook matched \"" + query + "\". Some notebooks:\n" + string.Join("\n", sample.ToArray()));
+                string url = GetValue(target) ?? "";
+                string targetTitle = SafeName(target).Trim();
+                Match tm = Regex.Match(url, @"(/notebook/([0-9a-f-]{36}))$", RegexOptions.IgnoreCase);
+                Invoke(target);
+                return new Dictionary<string, object>
+                {
+                    { "id", tm.Success ? tm.Groups[2].Value : "" },
+                    { "title", targetTitle },
+                    { "href", tm.Success ? tm.Groups[1].Value : "" },
+                };
             }
-            string url = GetValue(target) ?? "";
-            string targetTitle = SafeName(target).Trim();
-            Match tm = Regex.Match(url, @"(/notebook/([0-9a-f-]{36}))$", RegexOptions.IgnoreCase);
-            Invoke(target);
-            return new Dictionary<string, object>
+
+            // Fallback: when >3 notebooks exist, Gemini collapses older ones behind "All notebooks" (/notebooks/view).
+            AutomationElement allNb = FindHyperlinkByName(doc, "All notebooks");
+            if (allNb != null)
             {
-                { "id", tm.Success ? tm.Groups[2].Value : "" },
-                { "title", targetTitle },
-                { "href", tm.Success ? tm.Groups[1].Value : "" },
-            };
+                Invoke(allNb);
+                DateTime waitDeadline = DateTime.UtcNow.AddSeconds(6);
+                List<AutomationElement> cards = new List<AutomationElement>();
+                while (DateTime.UtcNow < waitDeadline)
+                {
+                    Thread.Sleep(250);
+                    foreach (AutomationElement g in FindAllByControlType(doc, ControlType.Group))
+                    {
+                        if (SafeClass(g).Contains("project-card")) cards.Add(g);
+                    }
+                    if (cards.Count > 0) break;
+                }
+                AutomationElement exactCard = null, partialCard = null;
+                string exactTitle = "", partialTitle = "";
+                HashSet<string> seenCards = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int pass = 0; pass < 20; pass++)
+                {
+                    cards.Clear();
+                    int added = 0;
+                    foreach (AutomationElement g in FindAllByControlType(doc, ControlType.Group))
+                    {
+                        if (SafeClass(g).Contains("project-card")) cards.Add(g);
+                    }
+                    foreach (AutomationElement card in cards)
+                    {
+                        string cardTitle = "";
+                        foreach (AutomationElement txt in FindAllByControlType(card, ControlType.Text))
+                        {
+                            string tn = SafeName(txt).Trim();
+                            if (string.IsNullOrEmpty(tn)) continue;
+                            if (Regex.IsMatch(tn, @"^\d+\s+sources?$", RegexOptions.IgnoreCase)) continue;
+                            cardTitle = tn;
+                        }
+                        if (string.IsNullOrEmpty(cardTitle)) continue;
+                        if (seenCards.Add(cardTitle)) added++;
+                        if (sample.Count < 15 && !sample.Contains("- " + cardTitle)) sample.Add("- " + cardTitle);
+                        if (exactCard == null && cardTitle.Equals(needle, StringComparison.OrdinalIgnoreCase))
+                        {
+                            exactCard = card;
+                            exactTitle = cardTitle;
+                        }
+                        else if (partialCard == null && cardTitle.ToLowerInvariant().Contains(needle))
+                        {
+                            partialCard = card;
+                            partialTitle = cardTitle;
+                        }
+                    }
+                    if (exactCard != null || partialCard != null) break;
+                    if (pass > 0 && added == 0) break;
+                    if (cards.Count == 0 || !ScrollSidebarAnchor(cards[cards.Count - 1])) break;
+                    Thread.Sleep(500);
+                }
+
+                AutomationElement chosenCard = exactCard ?? partialCard;
+                string chosenTitle = exactCard != null ? exactTitle : partialTitle;
+                if (chosenCard != null)
+                {
+                    object sp;
+                    if (chosenCard.TryGetCurrentPattern(ScrollItemPattern.Pattern, out sp))
+                    {
+                        try { ((ScrollItemPattern)sp).ScrollIntoView(); Thread.Sleep(250); } catch { }
+                    }
+                    Invoke(chosenCard);
+                    DateTime navDeadline = DateTime.UtcNow.AddSeconds(8);
+                    while (DateTime.UtcNow < navDeadline)
+                    {
+                        Thread.Sleep(250);
+                        string curUrl = GetValue(doc) ?? "";
+                        Match nm = Regex.Match(curUrl, @"(/notebook/([0-9a-f-]{36}))", RegexOptions.IgnoreCase);
+                        if (nm.Success)
+                        {
+                            return new Dictionary<string, object>
+                            {
+                                { "id", nm.Groups[2].Value },
+                                { "title", chosenTitle },
+                                { "href", nm.Groups[1].Value },
+                            };
+                        }
+                    }
+                }
+            }
+
+            throw new Exception("No notebook matched \"" + query + "\". Some notebooks:\n" + string.Join("\n", sample.ToArray()));
         }
 
         private static List<Dictionary<string, object>> ReadNotebookChatRows(AutomationElement doc, out List<AutomationElement> rowElements)
@@ -1799,7 +2009,9 @@ namespace GeminiDriverUia
             if (string.IsNullOrEmpty(title)) throw new Exception("notebook name is required");
             AutomationElement doc = RequireGeminiDoc();
             EnsureSidebarOpen(doc);
+            WaitForSidebarLinks(doc, @"^https://gemini\.google\.com/app/[0-9a-f]+", 5000);
             EnsureNotebooksExpanded(doc);
+            WaitForSidebarLinks(doc, @"^https://gemini\.google\.com/notebooks/create$", 4000);
             AutomationElement link = FindHyperlinkByUrlRegex(doc, @"^https://gemini\.google\.com/notebooks/create$");
             if (link == null) link = FindHyperlinkByName(doc, "New notebook");
             if (link == null) throw new Exception("Could not find the New notebook link.");

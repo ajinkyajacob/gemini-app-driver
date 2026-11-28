@@ -26,6 +26,16 @@ function ensureDir() {
   fs.mkdirSync(stateDir, { recursive: true });
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === 'EPERM';
+  }
+}
+
 export function loadState() {
   try {
     return JSON.parse(fs.readFileSync(statePath, 'utf8'));
@@ -59,8 +69,17 @@ export async function withFileLock(task, { timeoutMs = 15 * 60 * 1000 } = {}) {
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
       try {
+        let staleByPid = false;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+          if (parsed && typeof parsed.pid === 'number' && !isPidAlive(parsed.pid)) {
+            staleByPid = true;
+          }
+        } catch {
+          // Unparseable lock content falls back to LOCK_STALE_MS.
+        }
         const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+        if (staleByPid || Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
           fs.rmSync(lockPath, { force: true });
           continue;
         }

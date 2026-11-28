@@ -974,22 +974,49 @@ export class GeminiApp {
 
   async conversationsImpl({ limit = 50 } = {}) {
     await this.ready();
-    const items = await this.evaluate(`(() => {
-      const anchors = [...document.querySelectorAll(
-        'conversations-list a[href*="/app/"], side-navigation-v2 a[href*="/app/"], a[href^="/app/"]'
-      )];
-      const seen = new Set();
-      const out = [];
-      for (const a of anchors) {
-        const href = a.getAttribute('href') || '';
-        const match = href.match(/^\\/app\\/([0-9a-f]+)/);
-        if (!match || seen.has(match[1])) continue;
-        seen.add(match[1]);
-        const title = (a.innerText || '').trim();
-        if (!title) continue;
-        out.push({ id: match[1], title, href });
+    const items = await this.evaluate(`(async () => {
+      const limit = ${Math.max(1, Number(limit) || 50)};
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const collect = () => {
+        const anchors = [...document.querySelectorAll(
+          'conversations-list a[href*="/app/"], side-navigation-v2 a[href*="/app/"], a[href^="/app/"]'
+        )];
+        const seen = new Set();
+        const out = [];
+        let lastAnchor = null;
+        for (const a of anchors) {
+          const href = a.getAttribute('href') || '';
+          const match = href.match(/^\\/app\\/([0-9a-f]+)/);
+          if (!match) continue;
+          const title = (a.innerText || '').trim();
+          if (!title) continue;
+          lastAnchor = a;
+          if (seen.has(match[1])) continue;
+          seen.add(match[1]);
+          out.push({ id: match[1], title, href });
+          if (out.length >= limit) break;
+        }
+        return { out, lastAnchor };
+      };
+      let res = collect();
+      let idle = 0;
+      for (let pass = 0; pass < 100 && res.out.length < limit && res.lastAnchor; pass++) {
+        const prevCount = res.out.length;
+        res.lastAnchor.scrollIntoView({ block: 'end' });
+        const scroller = res.lastAnchor.closest('infinite-scroller, conversations-list, [role="navigation"]') || res.lastAnchor.parentElement;
+        if (scroller && scroller.scrollHeight > scroller.clientHeight) {
+          scroller.scrollTop = scroller.scrollHeight;
+        }
+        await sleep(750);
+        res = collect();
+        if (res.out.length <= prevCount) {
+          idle++;
+          if (idle >= 3) break;
+        } else {
+          idle = 0;
+        }
       }
-      return out;
+      return res.out.slice(0, limit);
     })()`);
     return { conversations: items.slice(0, limit) };
   }
@@ -1000,7 +1027,7 @@ export class GeminiApp {
 
   async openConversationImpl(query) {
     const before = await this.ready();
-    const { conversations } = await this.conversationsImpl();
+    const { conversations } = await this.conversationsImpl({ limit: 500 });
     const needle = String(query || '').trim().toLowerCase();
     const found =
       conversations.find((c) => c.id === needle) ||
@@ -1069,15 +1096,71 @@ export class GeminiApp {
   async openNotebookImpl(query) {
     const { notebooks } = await this.notebooksImpl();
     const needle = String(query || '').trim().toLowerCase();
-    const found = notebooks.find((item) => item.id === needle)
+    let found = notebooks.find((item) => item.id.toLowerCase() === needle)
       || notebooks.find((item) => item.title.toLowerCase() === needle)
       || notebooks.find((item) => item.title.toLowerCase().includes(needle));
+    if (!found) {
+      const allLinkExists = await this.evaluate(`(() => {
+        const link = [...document.querySelectorAll('a[href]')].find((a) => /\\/notebooks\\/view/i.test(a.getAttribute('href') || ''));
+        if (!link) return false;
+        link.click();
+        return true;
+      })()`);
+      if (allLinkExists) {
+        const clicked = await this.evaluate(`(async () => {
+          const needle = ${JSON.stringify(needle)};
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          for (let w = 0; w < 20; w++) {
+            if (document.querySelector('.project-card')) break;
+            await sleep(250);
+          }
+          const getTitle = (card) => {
+            const lines = (card.innerText || '').split('\\n').map((s) => s.trim()).filter(Boolean);
+            return lines.find((s) => !/^\\d+\\s+sources?$/i.test(s) && s.length > 1) || lines[1] || lines[0] || '';
+          };
+          for (let pass = 0; pass < 20; pass++) {
+            const cards = [...document.querySelectorAll('.project-card')];
+            const exact = cards.find((c) => getTitle(c).toLowerCase() === needle);
+            const partial = cards.find((c) => getTitle(c).toLowerCase().includes(needle));
+            const pick = exact || partial;
+            if (pick) {
+              const title = getTitle(pick);
+              pick.scrollIntoView({ block: 'center' });
+              pick.click();
+              return { title };
+            }
+            const last = cards[cards.length - 1];
+            if (!last) break;
+            last.scrollIntoView({ block: 'end' });
+            await sleep(500);
+            if (document.querySelectorAll('.project-card').length <= cards.length && pass > 0) break;
+          }
+          return null;
+        })()`);
+        if (clicked) {
+          const deadline = Date.now() + 8000;
+          while (Date.now() < deadline) {
+            const snapCheck = await this.snapshot();
+            if (snapCheck.notebookId) {
+              found = {
+                id: snapCheck.notebookId,
+                title: clicked.title,
+                href: `/notebook/${snapCheck.notebookId}`,
+              };
+              break;
+            }
+            await sleep(250);
+          }
+        }
+      }
+    } else {
+      await this.connect();
+      await this.withClient((client) => client.navigate(`https://gemini.google.com${found.href}`));
+    }
     if (!found) {
       const sample = notebooks.slice(0, 10).map((item) => `- ${item.title} (${item.id})`).join('\n');
       throw new Error(`No notebook matched "${query}". Some notebooks:\n${sample}`);
     }
-    await this.connect();
-    await this.withClient((client) => client.navigate(`https://gemini.google.com${found.href}`));
     const snap = await this.ready();
     const pastChats = await this.waitForNotebookChats();
     return { notebook: found, url: snap.url, notebookId: snap.notebookId, pastChats };
