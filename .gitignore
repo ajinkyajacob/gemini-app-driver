@@ -5,3 +5,4 @@ screenshots/
 # agent harness state
 .commandcode/
 .opencode/
+rust/target/

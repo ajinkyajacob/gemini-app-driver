@@ -16,41 +16,46 @@ Pages and rebuilt on every push.
 
 ## Why this works
 
-The Gemini Windows app is Electron. It checks its own command line and refuses to
-start if a debugging switch such as `--remote-debugging-port` is present:
+The Gemini Windows app is Electron (Chromium). Depending on the installed app version, the driver automatically chooses the right transport:
 
-```js
-var X = guard(app.isPackaged && ENV!=="dev", process.argv, process.execArgv);
-X ? (log + app.exit(1)) : start()
+- **Windows UI Automation (`uia`, default on integrity-protected `v1.21.1+`):** launches Gemini with `--force-renderer-accessibility` without modifying `app.asar` (checking PE `.rsrc` integrity metadata first), walks the Chromium UIA accessibility tree natively, handles `#32770` file upload dialogs, and captures window crops via Win32 `PrintWindow`.
+- **Chrome DevTools Protocol (`cdp`, legacy builds without ASAR integrity protection):** patches the single debugging-switch check byte-for-byte in `app.asar` (backing up `app.asar.driver-backup`) and attaches over WebSocket on `127.0.0.1:9333` with focus emulation enabled.
+
+## Implementations (Rust & Node.js)
+
+This branch includes a standalone native Windows **Rust binary** under `rust/` with full CLI and MCP JSON-RPC parity and zero runtime dependencies (`Node.js` or `csc.exe` not required at runtime).
+
+### Rust binary (recommended)
+
+- **Build prerequisite:** Rust toolchain (`cargo` / `rustc` 1.88+) targeting Windows.
+- **Build & test:**
+
+```powershell
+cargo test --manifest-path rust\Cargo.toml
+cargo build --release --manifest-path rust\Cargo.toml
 ```
 
-Depending on the installed Gemini version, the driver automatically selects the
-appropriate transport:
+The release executable is built at `rust\target\release\gemini-app-driver.exe` and accepts the exact same subcommands, flags, JSON schemas, and MCP stdio protocol as `node bin\gemini-app-driver.js`.
 
-- **Gemini 1.21.1+ (ASAR integrity enabled — Windows UI Automation mode):**
-  `Gemini.exe` embeds an `ElectronAsar` integrity manifest and validates SHA-256
-  hashes of `app.asar` at startup, so `app.asar` cannot be modified. The driver
-  detects ASAR integrity automatically, leaves `app.asar` completely untouched,
-  and drives the running app through **Windows UI Automation (UIA)** via a tiny
-  on-demand compiled .NET helper (`src/uia/GeminiUiaHelper.cs`, compiled once with
-  Windows' built-in `csc.exe`) and launches with `--force-renderer-accessibility`
-  when starting the app.
-- **Older builds without ASAR integrity (1.18–1.19 — CDP mode):** `setup` flips
-  the guard argument to `false` with a byte-for-byte, same-length patch inside
-  `app.asar` (backup kept as `app.asar.driver-backup`, restored via `restore`),
-  then attaches over the Chrome DevTools Protocol with focus emulation enabled.
+### Node.js implementation (legacy / reference)
 
-## Requirements
-
-- Windows, Node.js 22+ (uses the built-in `fetch` and `WebSocket`).
+- Windows, Node.js 22+ (uses built-in `fetch` and `WebSocket`).
 - The Gemini desktop app installed and signed in.
-- Nothing to `npm install` — the driver has no dependencies.
+- Nothing to `npm install` — the Node driver has no npm dependencies.
 
 ## Quick start
 
 ```powershell
-cd C:\Users\ajink\.t3\projects\gemini-app-driver
+# Using the Rust binary
+.\rust\target\release\gemini-app-driver.exe setup
+.\rust\target\release\gemini-app-driver.exe status
+.\rust\target\release\gemini-app-driver.exe ask --new-chat "Reply with exactly: hello"
+.\rust\target\release\gemini-app-driver.exe mode task
+.\rust\target\release\gemini-app-driver.exe read
+```
 
+```powershell
+# Or using Node.js
 node bin\gemini-app-driver.js setup
 node bin\gemini-app-driver.js status
 node bin\gemini-app-driver.js ask --new-chat "Reply with exactly: hello"
@@ -89,6 +94,7 @@ node bin/gemini-app-driver.js open-notebook-chat <title>
 node bin/gemini-app-driver.js new-notebook <name>
 node bin/gemini-app-driver.js rename-notebook <name>
 node bin/gemini-app-driver.js delete-notebook
+node bin/gemini-app-driver.js add-to-notebook [--conversation <id|title>] <notebook>
 node bin/gemini-app-driver.js open <id|partial title>
 node bin/gemini-app-driver.js stop
 node bin/gemini-app-driver.js screenshot [path]
@@ -121,15 +127,14 @@ empty answer with `"stopped": true` instead of hanging.
 node bin\gemini-app-driver.js mcp
 ```
 
-It speaks newline-delimited JSON-RPC 2.0 on stdio. Register it with any MCP
-client, for example:
+It speaks newline-delimited JSON-RPC 2.0 on stdio. Register either the standalone Rust binary or Node entry point with any MCP client, for example:
 
 ```json
 {
   "mcpServers": {
     "gemini-app": {
-      "command": "node",
-      "args": ["C:\\Users\\ajink\\.t3\\projects\\gemini-app-driver\\bin\\gemini-app-driver.js", "mcp"]
+      "command": "C:\\path\\to\\gemini-app-driver.exe",
+      "args": ["mcp"]
     }
   }
 }
@@ -160,6 +165,7 @@ client, for example:
 | `gemini_new_notebook` | `name` | Create a notebook via `/notebooks/create` and open it |
 | `gemini_rename_notebook` | `name` | Rename the open notebook |
 | `gemini_delete_notebook` | — | Delete the open notebook (destructive, "Delete everywhere") |
+| `gemini_add_to_notebook` | `notebook`, `conversation?` | Add/move the current (or specified) conversation into a notebook |
 | `gemini_open` | `conversation` | Open by id or partial title; returns its messages |
 | `gemini_stop` | — | Stop an in-flight response |
 | `gemini_screenshot` | `path?` | Page screenshot as an MCP image (+ saved path) |
