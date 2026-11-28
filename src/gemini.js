@@ -3,6 +3,7 @@ import path from 'node:path';
 import { CdpClient } from './cdp.js';
 import { classifyTargets, getAuthState, listTargets, sleep } from './app.js';
 import { AuthRequiredError, SIGN_IN_HINT } from './auth.js';
+import { settleConversation } from './conversation-settle.js';
 import { humanize, jitter, recordPrompt, waitForPromptGap, withFileLock } from './pacing.js';
 
 const GEMINI_URL = 'https://gemini.google.com/app';
@@ -998,6 +999,7 @@ export class GeminiApp {
   }
 
   async openConversationImpl(query) {
+    const before = await this.ready();
     const { conversations } = await this.conversationsImpl();
     const needle = String(query || '').trim().toLowerCase();
     const found =
@@ -1010,13 +1012,7 @@ export class GeminiApp {
     }
     await this.connect();
     await this.withClient((client) => client.navigate(`https://gemini.google.com${found.href}`));
-    await this.ready();
-    const deadline = Date.now() + 15000;
-    let snap = await this.snapshot();
-    while (Date.now() < deadline && snap.messages.length === 0) {
-      await sleep(500);
-      snap = await this.snapshot();
-    }
+    const snap = await settleConversation(() => this.snapshot(), before, found, { pollMs: 200 });
     return { conversation: found, messages: snap.messages, url: snap.url };
   }
 
@@ -1267,6 +1263,118 @@ export class GeminiApp {
 
   deleteNotebook() {
     return this.locked(() => this.deleteNotebookImpl());
+  }
+
+  async addToNotebookImpl(notebook, { conversation } = {}) {
+    const wanted = String(notebook ?? '').trim();
+    if (!wanted) throw new Error('notebook name or id is required');
+    if (conversation && String(conversation).trim()) {
+      await this.openConversationImpl(String(conversation).trim());
+    }
+    const before = await this.snapshot();
+    if (!before.conversationId) {
+      throw new Error('Open a conversation first (run open or pass --conversation).');
+    }
+
+    let targetTitle = wanted;
+    let resolvedId = null;
+    const resolveNb = async () => {
+      const { notebooks } = await this.notebooksImpl();
+      const needle = wanted.toLowerCase();
+      return (
+        notebooks.find((n) => n.id.toLowerCase() === needle) ||
+        notebooks.find((n) => n.title.toLowerCase() === needle) ||
+        notebooks.find((n) => n.title.toLowerCase().includes(needle)) ||
+        null
+      );
+    };
+    try {
+      let match = await resolveNb();
+      if (!match && /^[0-9a-f-]{36}$/i.test(wanted)) {
+        await this.evaluate(`(() => {
+          const openSb = document.querySelector('button[aria-label="Open sidebar"]');
+          if (openSb && !document.querySelector('button[aria-label="Close sidebar"]')) openSb.click();
+          const toggleNb = document.querySelector('button[aria-label="Toggle Notebooks"]');
+          if (toggleNb && toggleNb.getAttribute('aria-expanded') === 'false') toggleNb.click();
+        })()`);
+        await sleep(600);
+        match = await resolveNb();
+      }
+      if (match) {
+        targetTitle = match.title;
+        resolvedId = match.id;
+      }
+    } catch {}
+
+    const opened = await this.evaluate(`(() => {
+      const button = [...document.querySelectorAll('button')]
+        .find((b) => /^open menu for conversation actions/i.test(b.getAttribute('aria-label') || ''));
+      if (!button) return false;
+      button.click();
+      return true;
+    })()`);
+    if (!opened) throw new Error('Conversation actions menu button was not found.');
+    await sleep(600);
+    if (!(await this.clickMenuItem('Add to notebook'))) {
+      throw new Error('Could not find "Add to notebook" in conversation menu.');
+    }
+    await sleep(800);
+
+    const pickRes = await this.evaluate(`((target) => {
+      const dlg = [...document.querySelectorAll('mat-mdc-dialog-container, mat-dialog-container, [role="dialog"]')]
+        .find((d) => /move chat/i.test(d.innerText || ''));
+      if (!dlg) return { ok: false, error: 'no-dialog', available: [] };
+      const items = [...dlg.querySelectorAll('mat-list-option, [role="option"], mat-list-item, .mdc-list-item')];
+      const needle = target.toLowerCase();
+      const names = [];
+      let exact = null;
+      let partial = null;
+      for (const el of items) {
+        const text = (el.innerText || '').trim();
+        if (!text) continue;
+        names.push(text);
+        const low = text.toLowerCase();
+        if (!exact && low === needle) exact = { el, text };
+        else if (!partial && (low.includes(needle) || needle.includes(low))) partial = { el, text };
+      }
+      const chosen = exact || partial;
+      if (!chosen) {
+        const closeBtn = dlg.querySelector('button[aria-label*="Close" i]');
+        if (closeBtn) closeBtn.click();
+        return { ok: false, error: 'not-found', available: names };
+      }
+      chosen.el.click();
+      return { ok: true, matched: chosen.text };
+    })(${JSON.stringify(targetTitle)})`);
+
+    if (!pickRes?.ok) {
+      if (pickRes?.error === 'no-dialog') throw new Error('"Move chat" dialog did not appear.');
+      throw new Error(`No notebook matched "${wanted}" in Move chat dialog. Available: ${(pickRes?.available || []).join(', ')}`);
+    }
+    const closeDeadline = Date.now() + 5000;
+    let closed = false;
+    while (Date.now() < closeDeadline) {
+      await sleep(200);
+      const stillOpen = await this.evaluate(`Boolean([...document.querySelectorAll('mat-mdc-dialog-container, mat-dialog-container, [role="dialog"]')].find((d) => /move chat/i.test(d.innerText || '')))`);
+      if (!stillOpen) {
+        closed = true;
+        break;
+      }
+    }
+    if (!closed) throw new Error('"Move chat" dialog did not close after selecting notebook.');
+    await sleep(400);
+    const out = {
+      moved: true,
+      notebook: pickRes.matched || targetTitle,
+      conversationId: before.conversationId,
+      url: before.url,
+    };
+    if (resolvedId) out.notebookId = resolvedId;
+    return out;
+  }
+
+  addToNotebook(notebook, options = {}) {
+    return this.locked(() => this.addToNotebookImpl(notebook, options));
   }
 
   async stopImpl() {

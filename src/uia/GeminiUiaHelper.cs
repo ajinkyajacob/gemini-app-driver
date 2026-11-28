@@ -155,6 +155,7 @@ namespace GeminiDriverUia
                 case "new_notebook": return OpNewNotebook(GetString(args, "name") ?? "");
                 case "rename_notebook": return OpRenameNotebook(GetString(args, "name") ?? "");
                 case "delete_notebook": return OpDeleteNotebook();
+                case "add_to_notebook": return OpAddToNotebook(GetString(args, "notebook") ?? "");
                 case "stop": return OpStop();
                 case "screenshot": return OpScreenshot(GetString(args, "path"));
                 case "extract_images": return OpExtractImages(GetString(args, "dir"), GetInt(args, "messageIndex", -1));
@@ -1935,6 +1936,174 @@ namespace GeminiDriverUia
                 }
             }
             throw new Exception("Notebook still open after delete.");
+        }
+
+        private static object OpAddToNotebook(string notebook)
+        {
+            string wanted = (notebook ?? "").Trim();
+            if (string.IsNullOrEmpty(wanted)) throw new Exception("notebook name or id is required");
+            AutomationElement doc = RequireGeminiDoc();
+            string url = GetValue(doc) ?? "";
+            Match convMatch = Regex.Match(url, @"/app/([0-9a-f]+)", RegexOptions.IgnoreCase);
+            if (!convMatch.Success)
+            {
+                throw new Exception("Open a conversation first (run open or pass --conversation).");
+            }
+            string conversationId = convMatch.Groups[1].Value;
+
+            string targetTitle = wanted;
+            string resolvedId = null;
+            string needle = wanted.ToLowerInvariant();
+            Action scanLinks = () =>
+            {
+                foreach (AutomationElement link in FindAllByControlType(doc, ControlType.Hyperlink))
+                {
+                    string val = GetValue(link) ?? "";
+                    Match nm = Regex.Match(val, @"^https://gemini\.google\.com/notebook/([0-9a-f-]{36})$", RegexOptions.IgnoreCase);
+                    if (!nm.Success) continue;
+                    string nbId = nm.Groups[1].Value;
+                    string title = SafeName(link).Trim();
+                    if (string.IsNullOrEmpty(title)) continue;
+                    if (string.Equals(nbId, needle, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(title, wanted, StringComparison.OrdinalIgnoreCase))
+                    {
+                        targetTitle = title;
+                        resolvedId = nbId;
+                        return;
+                    }
+                    if (resolvedId == null && title.ToLowerInvariant().Contains(needle))
+                    {
+                        targetTitle = title;
+                        resolvedId = nbId;
+                    }
+                }
+            };
+            scanLinks();
+            if (resolvedId == null && Regex.IsMatch(wanted, @"^[0-9a-f-]{36}$", RegexOptions.IgnoreCase))
+            {
+                EnsureSidebarOpen(doc);
+                EnsureNotebooksExpanded(doc);
+                WaitForSidebarLinks(doc, @"/notebook/[0-9a-f-]{36}", 4000);
+                scanLinks();
+            }
+
+            AutomationElement actionsBtn = null;
+            DateTime btnDeadline = DateTime.UtcNow.AddMilliseconds(2500);
+            while (DateTime.UtcNow < btnDeadline)
+            {
+                actionsBtn = FindButtonByPrefix(doc, "Open menu for conversation actions");
+                if (actionsBtn != null) break;
+                Thread.Sleep(200);
+            }
+            if (actionsBtn == null) throw new Exception("Conversation actions menu button was not found.");
+            Invoke(actionsBtn);
+
+            AutomationElement addItem = null;
+            DateTime menuDeadline = DateTime.UtcNow.AddMilliseconds(2500);
+            while (DateTime.UtcNow < menuDeadline)
+            {
+                Thread.Sleep(200);
+                foreach (AutomationElement mi in FindAllByControlType(doc, ControlType.MenuItem))
+                {
+                    if (SafeName(mi).Trim().Equals("Add to notebook", StringComparison.OrdinalIgnoreCase))
+                    {
+                        addItem = mi;
+                        break;
+                    }
+                }
+                if (addItem != null) break;
+            }
+            if (addItem == null)
+            {
+                CloseOpenMenus(doc, actionsBtn);
+                throw new Exception("Could not find \"Add to notebook\" in conversation menu.");
+            }
+            Invoke(addItem);
+
+            AutomationElement moveDlg = null;
+            DateTime dlgDeadline = DateTime.UtcNow.AddMilliseconds(4000);
+            while (DateTime.UtcNow < dlgDeadline)
+            {
+                Thread.Sleep(200);
+                foreach (AutomationElement w in FindAllByControlType(doc, ControlType.Window))
+                {
+                    if (SafeName(w).Trim().Equals("Move chat", StringComparison.OrdinalIgnoreCase))
+                    {
+                        moveDlg = w;
+                        break;
+                    }
+                }
+                if (moveDlg != null) break;
+            }
+            if (moveDlg == null) throw new Exception("\"Move chat\" dialog did not appear.");
+
+            string targetLow = targetTitle.ToLowerInvariant();
+            AutomationElement exactEl = null;
+            string exactName = null;
+            AutomationElement partialEl = null;
+            string partialName = null;
+            List<string> available = new List<string>();
+            foreach (AutomationElement item in FindAllByControlType(moveDlg, ControlType.ListItem))
+            {
+                string name = SafeName(item).Trim();
+                if (string.IsNullOrEmpty(name)) continue;
+                available.Add(name);
+                string nLow = name.ToLowerInvariant();
+                if (nLow == targetLow)
+                {
+                    exactEl = item;
+                    exactName = name;
+                    break;
+                }
+                if (partialEl == null && (nLow.Contains(targetLow) || targetLow.Contains(nLow)))
+                {
+                    partialEl = item;
+                    partialName = name;
+                }
+            }
+
+            AutomationElement targetEl = exactEl ?? partialEl;
+            string matchedName = exactName ?? partialName;
+            if (targetEl == null)
+            {
+                AutomationElement closeBtn = FindButtonByPrefix(moveDlg, "Close");
+                if (closeBtn != null) { try { Invoke(closeBtn); } catch { } }
+                throw new Exception("No notebook matched \"" + wanted + "\" in Move chat dialog. Available: " + string.Join(", ", available.ToArray()));
+            }
+            Invoke(targetEl);
+
+            DateTime closeDeadline = DateTime.UtcNow.AddMilliseconds(5000);
+            bool closed = false;
+            while (DateTime.UtcNow < closeDeadline)
+            {
+                Thread.Sleep(200);
+                bool stillOpen = false;
+                foreach (AutomationElement w in FindAllByControlType(doc, ControlType.Window))
+                {
+                    if (SafeName(w).Trim().Equals("Move chat", StringComparison.OrdinalIgnoreCase))
+                    {
+                        stillOpen = true;
+                        break;
+                    }
+                }
+                if (!stillOpen)
+                {
+                    closed = true;
+                    break;
+                }
+            }
+            if (!closed) throw new Exception("\"Move chat\" dialog did not close after selecting notebook.");
+            Thread.Sleep(400);
+
+            Dictionary<string, object> result = new Dictionary<string, object>
+            {
+                { "moved", true },
+                { "notebook", matchedName },
+                { "conversationId", conversationId },
+                { "url", url },
+            };
+            if (resolvedId != null) result["notebookId"] = resolvedId;
+            return result;
         }
 
         private static object OpStop()

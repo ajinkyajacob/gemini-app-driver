@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { AuthRequiredError, SIGN_IN_HINT } from './auth.js';
+import { settleConversation } from './conversation-settle.js';
 import { humanize, jitter, recordPrompt, sleep, stateDir, waitForPromptGap, withFileLock } from './pacing.js';
 import { UiaClient } from './uia-client.js';
 
@@ -383,23 +384,9 @@ export class UiaGeminiApp {
   }
 
   async openConversationImpl(query) {
+    const before = await this.ready();
     const found = await this.call('open_conversation', { query });
-    await this.ready();
-    const deadline = Date.now() + 15000;
-    let snap = await this.snapshot();
-    while (
-      Date.now() < deadline &&
-      (snap.conversationId !== found.id || snap.messages.length < 2)
-    ) {
-      if (snap.conversationId === found.id && snap.messages.length === 1 && !snap.streaming) {
-        // Give the model response bubble a brief window to mount after the user query.
-        await sleep(600);
-        snap = await this.snapshot();
-        if (snap.messages.length >= 2) break;
-      }
-      await sleep(400);
-      snap = await this.snapshot();
-    }
+    const snap = await settleConversation(() => this.snapshot(), before, found, { pollMs: 350 });
     const last = snap.messages[snap.messages.length - 1];
     if (last?.role === 'model' && last.images > 0) {
       const captured = await this.extractResponseImages(-1);
@@ -464,6 +451,19 @@ export class UiaGeminiApp {
 
   deleteNotebook() {
     return this.locked(() => this.call('delete_notebook', {}, { timeoutMs: 45000 }));
+  }
+
+  async addToNotebookImpl(notebook, { conversation } = {}) {
+    const nb = String(notebook ?? '').trim();
+    if (!nb) throw new Error('notebook name or id is required');
+    if (conversation && String(conversation).trim()) {
+      await this.openConversationImpl(String(conversation).trim());
+    }
+    return this.call('add_to_notebook', { notebook: nb });
+  }
+
+  addToNotebook(notebook, options = {}) {
+    return this.locked(() => this.addToNotebookImpl(notebook, options));
   }
 
   stop() {

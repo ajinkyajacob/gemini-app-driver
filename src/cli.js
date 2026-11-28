@@ -46,6 +46,7 @@ Usage:
   gemini-app-driver new-notebook <name>        create a notebook
   gemini-app-driver rename-notebook <name>     rename the open notebook
   gemini-app-driver delete-notebook            delete the open notebook (asks nothing)
+  gemini-app-driver add-to-notebook <notebook> move current chat (or --conversation) into a notebook
   gemini-app-driver open <id|title>            open a conversation
   gemini-app-driver stop                       stop an in-flight response
   gemini-app-driver screenshot [path]          save a PNG of the Gemini page
@@ -411,6 +412,15 @@ export async function main(argv = process.argv.slice(2)) {
       case 'delete-notebook': {
         const driver = await connect();
         process.stdout.write(`${JSON.stringify(await driver.deleteNotebook(), null, 2)}\n`);
+        return;
+      }
+
+      case 'add-to-notebook': {
+        const notebook = positional.join(' ').trim();
+        if (!notebook) throw new Error('Missing notebook id or title.');
+        const driver = await connect();
+        const result = await driver.addToNotebook(notebook, { conversation: flags.conversation });
+        process.stdout.write(`${JSON.stringify({ ok: true, ...result }, null, 2)}\n`);
         return;
       }
 

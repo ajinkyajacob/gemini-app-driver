@@ -229,6 +229,22 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
+    name: 'gemini_add_to_notebook',
+    description: 'Add/move the currently open conversation (or a specified conversation) into a notebook.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        notebook: { type: 'string', description: 'Target notebook id or title (partial match supported).' },
+        conversation: {
+          type: 'string',
+          description: 'Optional conversation id or title to open and move first; defaults to the currently open conversation.',
+        },
+      },
+      required: ['notebook'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'gemini_conversations',
     description: 'List conversations from the Gemini sidebar with their ids and titles.',
     inputSchema: {
@@ -565,6 +581,13 @@ export class McpServer {
         const app = await this.ensure();
         const result = await app.deleteNotebook();
         return { content: [{ type: 'text', text: jsonText(result) }] };
+      }
+
+      case 'gemini_add_to_notebook': {
+        if (!args.notebook) throw new Error('notebook is required');
+        const app = await this.ensure();
+        const result = await app.addToNotebook(args.notebook, { conversation: args.conversation });
+        return { content: [{ type: 'text', text: jsonText({ ok: true, ...result }) }] };
       }
 
       case 'gemini_conversations': {
