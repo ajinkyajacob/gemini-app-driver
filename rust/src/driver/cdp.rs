@@ -14,9 +14,9 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::driver::{
-    AttachGroup, AttachResult, BackendAuthSnapshot, ConversationItem, ConversationsResult,
-    DeleteNotebookResult, MenuItem, ModeResult, ModelOption, ModelsResult, NewNotebookResult,
-    NotebookChatItem, NotebookChatsResult, NotebookItem, NotebooksResult, OpenConversationResult,
+    AddToNotebookResult, AttachGroup, AttachResult, BackendAuthSnapshot, ConversationItem,
+    ConversationsResult, DeleteNotebookResult, MenuItem, ModeResult, ModelOption, ModelsResult,
+    NewNotebookResult, NotebookChatItem, NotebookChatsResult, NotebookItem, NotebooksResult,
     OpenNotebookChatResult, OpenNotebookResult, PageSnapshot, RenameNotebookResult, SetModelResult,
     SetToolResult, StopResult, ThinkingInfo, ToolsResult, TransportBackend, normalize_text,
 };
@@ -1598,34 +1598,64 @@ impl TransportBackend for CdpBackend {
     }
 
     async fn conversations(&self, limit: usize) -> Result<ConversationsResult> {
-        let v = self
-            .evaluate(
-                r#"(() => {
-                  const anchors = [...document.querySelectorAll(
-                    'conversations-list a[href*="/app/"], side-navigation-v2 a[href*="/app/"], a[href^="/app/"]'
-                  )];
-                  const seen = new Set();
-                  const out = [];
-                  for (const a of anchors) {
-                    const href = a.getAttribute('href') || '';
-                    const match = href.match(/^\/app\/([0-9a-f]+)/);
-                    if (!match || seen.has(match[1])) continue;
-                    seen.add(match[1]);
-                    const title = (a.innerText || '').trim();
-                    if (!title) continue;
-                    out.push({ id: match[1], title, href });
-                  }
-                  return out;
-                })()"#,
-            )
-            .await?;
+        let expr = format!(
+            r#"(async () => {{
+              const limit = {limit};
+              const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+              const collect = () => {{
+                const anchors = [...document.querySelectorAll(
+                  'conversations-list a[href*="/app/"], side-navigation-v2 a[href*="/app/"], a[href^="/app/"]'
+                )];
+                const seen = new Set();
+                const out = [];
+                let lastAnchor = null;
+                for (const a of anchors) {{
+                  const href = a.getAttribute('href') || '';
+                  const match = href.match(/^\/app\/([0-9a-f]+)/);
+                  if (!match) continue;
+                  const title = (a.innerText || '').trim();
+                  if (!title) continue;
+                  lastAnchor = a;
+                  if (seen.has(match[1])) continue;
+                  seen.add(match[1]);
+                  out.push({{ id: match[1], title, href }});
+                  if (out.length >= limit) break;
+                }}
+                return {{ out, lastAnchor }};
+              }};
+              let res = collect();
+              let idle = 0;
+              for (let pass = 0; pass < 40 && res.out.length < limit && res.lastAnchor; pass++) {{
+                const prevCount = res.out.length;
+                res.lastAnchor.scrollIntoView({{ block: 'end' }});
+                const scroller = res.lastAnchor.closest('infinite-scroller, conversations-list, [role="navigation"]') || res.lastAnchor.parentElement;
+                if (scroller && scroller.scrollHeight > scroller.clientHeight) {{
+                  scroller.scrollTop = scroller.scrollHeight;
+                }}
+                await sleep(750);
+                res = collect();
+                if (res.out.length <= prevCount) {{
+                  idle++;
+                  if (idle >= 2) break;
+                }} else {{
+                  idle = 0;
+                }}
+              }}
+              return res.out.slice(0, limit);
+            }})()"#
+        );
+        let v = self.evaluate(&expr).await?;
         let mut items: Vec<ConversationItem> = serde_json::from_value(v)?;
         items.truncate(limit);
         Ok(ConversationsResult { conversations: items })
     }
 
-    async fn open_conversation(&self, query: &str) -> Result<OpenConversationResult> {
-        let all = self.conversations(50).await?.conversations;
+    fn snapshot_poll_interval(&self) -> Duration {
+        Duration::from_millis(200)
+    }
+
+    async fn open_conversation(&self, query: &str) -> Result<ConversationItem> {
+        let all = self.conversations(250).await?.conversations;
         let needle = query.trim().to_ascii_lowercase();
         let found = all
             .iter()
@@ -1653,29 +1683,7 @@ impl TransportBackend for CdpBackend {
         })
         .await?;
 
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(15_000);
-        let mut snap = self.snapshot().await?;
-        while tokio::time::Instant::now() < deadline
-            && (snap.editor_text.is_none()
-                || snap.conversation_id.as_deref() != Some(found.id.as_str())
-                || snap.messages.len() < 2)
-        {
-            if snap.conversation_id.as_deref() == Some(found.id.as_str())
-                && snap.messages.len() == 1
-                && !snap.streaming
-            {
-                tokio::time::sleep(Duration::from_millis(600)).await;
-                snap = self.snapshot().await?;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            snap = self.snapshot().await?;
-        }
-        Ok(OpenConversationResult {
-            conversation: found,
-            messages: snap.messages,
-            url: snap.url,
-        })
+        Ok(found)
     }
 
     async fn notebooks(&self, limit: usize) -> Result<NotebooksResult> {
@@ -2065,6 +2073,182 @@ impl TransportBackend for CdpBackend {
             });
         }
         Err(DriverError::Other("Notebook still open after delete.".to_string()))
+    }
+
+    async fn add_to_notebook(&self, notebook: &str) -> Result<AddToNotebookResult> {
+        let wanted = notebook.trim();
+        if wanted.is_empty() {
+            return Err(DriverError::InvalidInput(
+                "notebook name or id is required".to_string(),
+            ));
+        }
+        let before = self.snapshot().await?;
+        let Some(conversation_id) = before.conversation_id.clone() else {
+            return Err(DriverError::InvalidInput(
+                "Open a conversation first (run open or pass --conversation).".to_string(),
+            ));
+        };
+
+        let mut target_title = wanted.to_string();
+        let mut resolved_id: Option<String> = None;
+        let is_uuid =
+            wanted.len() == 36 && wanted.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        let find_match = |nb_list: NotebooksResult| -> Option<(String, String)> {
+            let needle = wanted.to_ascii_lowercase();
+            nb_list
+                .notebooks
+                .iter()
+                .find(|n| n.id.eq_ignore_ascii_case(&needle))
+                .or_else(|| nb_list.notebooks.iter().find(|n| n.title.eq_ignore_ascii_case(&needle)))
+                .or_else(|| {
+                    nb_list
+                        .notebooks
+                        .iter()
+                        .find(|n| n.title.to_ascii_lowercase().contains(&needle))
+                })
+                .map(|m| (m.title.clone(), m.id.clone()))
+        };
+        if let Ok(nb_list) = self.notebooks(50).await
+            && let Some((t, id)) = find_match(nb_list)
+        {
+            target_title = t;
+            resolved_id = Some(id);
+        } else if is_uuid {
+            let _ = self
+                .evaluate(
+                    r#"(() => {
+                      const openSb = document.querySelector('button[aria-label="Open sidebar"]');
+                      if (openSb && !document.querySelector('button[aria-label="Close sidebar"]')) openSb.click();
+                      const toggleNb = document.querySelector('button[aria-label="Toggle Notebooks"]');
+                      if (toggleNb && toggleNb.getAttribute('aria-expanded') === 'false') toggleNb.click();
+                    })()"#,
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            if let Ok(nb_list) = self.notebooks(50).await
+                && let Some((t, id)) = find_match(nb_list)
+            {
+                target_title = t;
+                resolved_id = Some(id);
+            }
+        }
+
+        let opened = self
+            .evaluate(
+                r#"(() => {
+                  const button = [...document.querySelectorAll('button')]
+                    .find((b) => /^open menu for conversation actions/i.test(b.getAttribute('aria-label') || ''));
+                  if (!button) return false;
+                  button.click();
+                  return true;
+                })()"#,
+            )
+            .await?
+            .as_bool()
+            .unwrap_or(false);
+        if !opened {
+            return Err(DriverError::Other(
+                "Conversation actions menu button was not found.".to_string(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        if !self.click_menu_item("Add to notebook").await? {
+            return Err(DriverError::Other(
+                "Could not find \"Add to notebook\" in conversation menu.".to_string(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        let pick_res = self
+            .evaluate(&format!(
+                r#"((target) => {{
+                  const dlg = [...document.querySelectorAll('mat-mdc-dialog-container, mat-dialog-container, [role="dialog"]')]
+                    .find((d) => /move chat/i.test(d.innerText || ''));
+                  if (!dlg) return {{ ok: false, error: 'no-dialog', available: [] }};
+                  const items = [...dlg.querySelectorAll('mat-list-option, [role="option"], mat-list-item, .mdc-list-item')];
+                  const needle = target.toLowerCase();
+                  const names = [];
+                  let exact = null;
+                  let partial = null;
+                  for (const el of items) {{
+                    const text = (el.innerText || '').trim();
+                    if (!text) continue;
+                    names.push(text);
+                    const low = text.toLowerCase();
+                    if (!exact && low === needle) exact = {{ el, text }};
+                    else if (!partial && (low.includes(needle) || needle.includes(low))) partial = {{ el, text }};
+                  }}
+                  const chosen = exact || partial;
+                  if (!chosen) {{
+                    const closeBtn = dlg.querySelector('button[aria-label*="Close" i]');
+                    if (closeBtn) closeBtn.click();
+                    return {{ ok: false, error: 'not-found', available: names }};
+                  }}
+                  chosen.el.click();
+                  return {{ ok: true, matched: chosen.text }};
+                }})({})"#,
+                serde_json::to_string(&target_title)?
+            ))
+            .await?;
+
+        if !pick_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let err_kind = pick_res.get("error").and_then(|v| v.as_str()).unwrap_or("");
+            if err_kind == "no-dialog" {
+                return Err(DriverError::Other(
+                    "\"Move chat\" dialog did not appear.".to_string(),
+                ));
+            }
+            let avail: Vec<String> = pick_res
+                .get("available")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Err(DriverError::InvalidInput(format!(
+                "No notebook matched \"{wanted}\" in Move chat dialog. Available: {}",
+                avail.join(", ")
+            )));
+        }
+
+        let matched = pick_res
+            .get("matched")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&target_title)
+            .to_string();
+
+        let close_deadline = tokio::time::Instant::now() + Duration::from_millis(5000);
+        let mut closed = false;
+        while tokio::time::Instant::now() < close_deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let still_open = self
+                .evaluate(
+                    r#"Boolean([...document.querySelectorAll('mat-mdc-dialog-container, mat-dialog-container, [role="dialog"]')].find((d) => /move chat/i.test(d.innerText || '')))"#,
+                )
+                .await?
+                .as_bool()
+                .unwrap_or(false);
+            if !still_open {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            return Err(DriverError::Other(
+                "\"Move chat\" dialog did not close after selecting notebook.".to_string(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        Ok(AddToNotebookResult {
+            moved: true,
+            notebook: matched,
+            notebook_id: resolved_id,
+            conversation_id,
+            url: before.url,
+        })
     }
 
     async fn stop(&self) -> Result<StopResult> {

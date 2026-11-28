@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use crate::driver::uia::worker::{UiaOp, UiaReply, UiaWorkerHandle};
 use crate::driver::{
-    AttachResult, BackendAuthSnapshot, ConversationsResult, DeleteNotebookResult, ImageDetail,
-    ModeResult, ModelsResult, NewNotebookResult, NotebookChatsResult, NotebooksResult,
-    OpenConversationResult, OpenNotebookChatResult, OpenNotebookResult, PageSnapshot,
+    AddToNotebookResult, AttachResult, BackendAuthSnapshot, ConversationItem, ConversationsResult,
+    DeleteNotebookResult, ImageDetail, ModeResult, ModelsResult, NewNotebookResult,
+    NotebookChatsResult, NotebooksResult, OpenNotebookChatResult, OpenNotebookResult, PageSnapshot,
     RenameNotebookResult, SetModelResult, SetToolResult, StopResult, ThinkingInfo, ToolsResult,
     TransportBackend, is_sign_in_url, normalize_text,
 };
@@ -319,8 +319,9 @@ impl TransportBackend for UiaBackend {
     }
 
     async fn conversations(&self, limit: usize) -> Result<ConversationsResult> {
+        let timeout_ms = if limit > 25 { 190_000 } else { DEFAULT_UIA_TIMEOUT_MS };
         match self
-            .call(UiaOp::Conversations { limit }, DEFAULT_UIA_TIMEOUT_MS)
+            .call(UiaOp::Conversations { limit }, timeout_ms)
             .await?
         {
             UiaReply::Conversations(c) => Ok(c),
@@ -328,44 +329,19 @@ impl TransportBackend for UiaBackend {
         }
     }
 
-    async fn open_conversation(&self, query: &str) -> Result<OpenConversationResult> {
-        let found = match self
+    async fn open_conversation(&self, query: &str) -> Result<ConversationItem> {
+        match self
             .call(
                 UiaOp::OpenConversation {
                     query: query.to_string(),
                 },
-                DEFAULT_UIA_TIMEOUT_MS,
+                190_000,
             )
             .await?
         {
-            UiaReply::ConversationItem(c) => c,
+            UiaReply::ConversationItem(c) => Ok(c),
             _ => unreachable!("unexpected UIA reply for OpenConversation"),
-        };
-
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(15_000);
-        let mut snap = self.snapshot().await?;
-        while tokio::time::Instant::now() < deadline
-            && (snap.editor_text.is_none()
-                || snap.conversation_id.as_deref() != Some(found.id.as_str())
-                || snap.messages.len() < 2)
-        {
-            if snap.conversation_id.as_deref() == Some(found.id.as_str())
-                && snap.messages.len() == 1
-                && !snap.streaming
-            {
-                tokio::time::sleep(Duration::from_millis(600)).await;
-                snap = self.snapshot().await?;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            snap = self.snapshot().await?;
         }
-
-        Ok(OpenConversationResult {
-            conversation: found,
-            messages: snap.messages,
-            url: snap.url,
-        })
     }
 
     async fn notebooks(&self, limit: usize) -> Result<NotebooksResult> {
@@ -480,6 +456,21 @@ impl TransportBackend for UiaBackend {
         match self.call(UiaOp::DeleteNotebook, DEFAULT_UIA_TIMEOUT_MS).await? {
             UiaReply::DeleteNotebook(r) => Ok(r),
             _ => unreachable!("unexpected UIA reply for DeleteNotebook"),
+        }
+    }
+
+    async fn add_to_notebook(&self, notebook: &str) -> Result<AddToNotebookResult> {
+        match self
+            .call(
+                UiaOp::AddToNotebook {
+                    notebook: notebook.to_string(),
+                },
+                DEFAULT_UIA_TIMEOUT_MS,
+            )
+            .await?
+        {
+            UiaReply::AddToNotebook(r) => Ok(r),
+            _ => unreachable!("unexpected UIA reply for AddToNotebook"),
         }
     }
 

@@ -94,6 +94,7 @@ node bin/gemini-app-driver.js open-notebook-chat <title>
 node bin/gemini-app-driver.js new-notebook <name>
 node bin/gemini-app-driver.js rename-notebook <name>
 node bin/gemini-app-driver.js delete-notebook
+node bin/gemini-app-driver.js add-to-notebook [--conversation <id|title>] <notebook>
 node bin/gemini-app-driver.js open <id|partial title>
 node bin/gemini-app-driver.js stop
 node bin/gemini-app-driver.js screenshot [path]
@@ -164,6 +165,7 @@ It speaks newline-delimited JSON-RPC 2.0 on stdio. Register either the standalon
 | `gemini_new_notebook` | `name` | Create a notebook via `/notebooks/create` and open it |
 | `gemini_rename_notebook` | `name` | Rename the open notebook |
 | `gemini_delete_notebook` | — | Delete the open notebook (destructive, "Delete everywhere") |
+| `gemini_add_to_notebook` | `notebook`, `conversation?` | Add/move the current (or specified) conversation into a notebook |
 | `gemini_open` | `conversation` | Open by id or partial title; returns its messages |
 | `gemini_stop` | — | Stop an in-flight response |
 | `gemini_screenshot` | `path?` | Page screenshot as an MCP image (+ saved path) |

@@ -42,6 +42,7 @@ Usage:
   gemini-app-driver new-notebook <name>        create a notebook
   gemini-app-driver rename-notebook <name>     rename the open notebook
   gemini-app-driver delete-notebook            delete the open notebook (asks nothing)
+  gemini-app-driver add-to-notebook <notebook> move current chat (or --conversation) into a notebook
   gemini-app-driver open <id|title>            open a conversation
   gemini-app-driver stop                       stop an in-flight response
   gemini-app-driver screenshot [path]          save a PNG of the Gemini page
@@ -71,6 +72,8 @@ pub struct GlobalFlags {
     pub json: bool,
     #[arg(long, global = true)]
     pub limit: Option<usize>,
+    #[arg(long, global = true)]
+    pub conversation: Option<String>,
     #[arg(short = 'h', long = "help", global = true)]
     pub help: bool,
 }
@@ -140,6 +143,10 @@ pub enum Command {
     },
     #[command(name = "delete-notebook")]
     DeleteNotebook,
+    #[command(name = "add-to-notebook")]
+    AddToNotebook {
+        notebook: Vec<String>,
+    },
     Open {
         query: Vec<String>,
     },
@@ -586,6 +593,23 @@ async fn run_connected_command(
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(0)
         }
+        Command::AddToNotebook { notebook } => {
+            let nb = notebook.join(" ").trim().to_string();
+            if nb.is_empty() {
+                return Err(DriverError::InvalidInput(
+                    "Missing notebook id or title.".to_string(),
+                ));
+            }
+            let res = driver
+                .add_to_notebook(&nb, flags.conversation.as_deref())
+                .await?;
+            let mut val = serde_json::to_value(res)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("ok".into(), Value::Bool(true));
+            }
+            println!("{}", serde_json::to_string_pretty(&val)?);
+            Ok(0)
+        }
         Command::Open { query } => {
             let q = query.join(" ").trim().to_string();
             if q.is_empty() {
@@ -693,6 +717,20 @@ mod tests {
         assert_eq!(cli2.flags.timeout, Some(240_000));
         match cli2.command.unwrap() {
             Command::Ask { prompt } => assert_eq!(prompt, vec!["hello", "world"]),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli3 = parse_cli_from([
+            "gemini-app-driver",
+            "add-to-notebook",
+            "gemini-app-driver",
+            "--conversation",
+            "d9522a20352e2d17",
+        ])
+        .unwrap();
+        assert_eq!(cli3.flags.conversation.as_deref(), Some("d9522a20352e2d17"));
+        match cli3.command.unwrap() {
+            Command::AddToNotebook { notebook } => assert_eq!(notebook, vec!["gemini-app-driver"]),
             other => panic!("unexpected command: {other:?}"),
         }
     }

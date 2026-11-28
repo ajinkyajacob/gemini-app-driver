@@ -222,20 +222,30 @@ pub fn element_array_to_vec(
     out
 }
 
+fn child_elements(ctx: &UiaCtx, el: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
+    let mut out = Vec::new();
+    let mut child = first_child(ctx, el);
+    while let Some(c) = child {
+        child = next_sibling(ctx, &c);
+        out.push(c);
+    }
+    out
+}
+
 pub fn find_descendant_by_class(
     ctx: &UiaCtx,
     root: &IUIAutomationElement,
     class_part: &str,
 ) -> Option<IUIAutomationElement> {
-    let mut child = first_child(ctx, root);
-    while let Some(c) = child {
+    let mut stack = child_elements(ctx, root);
+    stack.reverse();
+    while let Some(c) = stack.pop() {
         if safe_class(&c).contains(class_part) {
             return Some(c);
         }
-        if let Some(found) = find_descendant_by_class(ctx, &c, class_part) {
-            return Some(found);
-        }
-        child = next_sibling(ctx, &c);
+        let mut children = child_elements(ctx, &c);
+        children.reverse();
+        stack.extend(children);
     }
     None
 }
@@ -443,101 +453,105 @@ pub fn scan_document(ctx: &UiaCtx, doc: &IUIAutomationElement) -> SnapshotScan {
     scan
 }
 
-fn walk_snapshot(ctx: &UiaCtx, el: &IUIAutomationElement, scan: &mut SnapshotScan) {
-    let Some(ct) = safe_control_type(el) else {
-        return;
-    };
-    let cls = safe_class(el);
-    let name = safe_name(el);
+fn walk_snapshot(ctx: &UiaCtx, doc: &IUIAutomationElement, scan: &mut SnapshotScan) {
+    let mut stack = vec![doc.clone()];
+    while let Some(el) = stack.pop() {
+        let Some(ct) = safe_control_type(&el) else {
+            continue;
+        };
+        let cls = safe_class(&el);
+        let name = safe_name(&el);
 
-    if ct == UIA_HyperlinkControlTypeId && name.starts_with("Google Account:") {
-        if let Some(s) = name.find('(')
-            && let Some(rel_e) = name[s + 1..].find(')')
-        {
-            scan.account = Some(name[s + 1..s + 1 + rel_e].to_string());
-        }
-    } else if ct == UIA_EditControlTypeId && (cls.contains("ql-editor") || scan.editor_text.is_none()) {
-        let is_blank = cls.contains("ql-blank");
-        let val = get_value(el).unwrap_or_default();
-        if is_blank {
-            scan.editor_text = Some(String::new());
-            scan.editor_empty = Some(true);
-            scan.editor_placeholder = Some(val.trim().to_string());
-        } else {
-            let trimmed = val.trim_end_matches(&['\r', '\n'][..]).to_string();
-            let empty = trimmed.trim().is_empty();
-            scan.editor_text = Some(trimmed);
-            scan.editor_empty = Some(empty);
-            scan.editor_placeholder = Some(name);
-        }
-    } else if ct == UIA_ButtonControlTypeId {
-        if RE_STOP_BTN.is_match(&name) {
-            scan.streaming = true;
-        } else if name.to_ascii_lowercase().starts_with("open mode picker") {
-            let lower = name.to_ascii_lowercase();
-            if let Some(idx) = lower.find("currently ") {
-                scan.model = Some(name[idx + "currently ".len()..].trim().to_string());
+        if ct == UIA_HyperlinkControlTypeId && name.starts_with("Google Account:") {
+            if let Some(s) = name.find('(')
+                && let Some(rel_e) = name[s + 1..].find(')')
+            {
+                scan.account = Some(name[s + 1..s + 1 + rel_e].to_string());
             }
-        } else if cls.contains("gem-segmented-button-action") {
-            let lower = name.trim().to_ascii_lowercase();
-            if lower == "chat" || lower == "task" {
-                if !scan.mode_options.contains(&lower) {
-                    scan.mode_options.push(lower.clone());
+        } else if ct == UIA_EditControlTypeId && (cls.contains("ql-editor") || scan.editor_text.is_none()) {
+            let is_blank = cls.contains("ql-blank");
+            let val = get_value(&el).unwrap_or_default();
+            if is_blank {
+                scan.editor_text = Some(String::new());
+                scan.editor_empty = Some(true);
+                scan.editor_placeholder = Some(val.trim().to_string());
+            } else {
+                let trimmed = val.trim_end_matches(&['\r', '\n'][..]).to_string();
+                let empty = trimmed.trim().is_empty();
+                scan.editor_text = Some(trimmed);
+                scan.editor_empty = Some(empty);
+                scan.editor_placeholder = Some(name);
+            }
+        } else if ct == UIA_ButtonControlTypeId {
+            if RE_STOP_BTN.is_match(&name) {
+                scan.streaming = true;
+            } else if name.to_ascii_lowercase().starts_with("open mode picker") {
+                let lower = name.to_ascii_lowercase();
+                if let Some(idx) = lower.find("currently ") {
+                    scan.model = Some(name[idx + "currently ".len()..].trim().to_string());
                 }
-                if let Ok(tp) = unsafe { el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
-                    && let Ok(state) = unsafe { tp.CurrentToggleState() }
-                    && state == ToggleState_On
-                {
-                    scan.mode = Some(lower);
+            } else if cls.contains("gem-segmented-button-action") {
+                let lower = name.trim().to_ascii_lowercase();
+                if lower == "chat" || lower == "task" {
+                    if !scan.mode_options.contains(&lower) {
+                        scan.mode_options.push(lower.clone());
+                    }
+                    if let Ok(tp) = unsafe { el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
+                        && let Ok(state) = unsafe { tp.CurrentToggleState() }
+                        && state == ToggleState_On
+                    {
+                        scan.mode = Some(lower);
+                    }
                 }
             }
+        } else if ct == UIA_GroupControlTypeId && cls.contains("user-query-bubble-with-background") {
+            let text = extract_text(ctx, &el, false);
+            scan.messages.push(ChatMessage {
+                role: MessageRole::User,
+                text,
+                images: None,
+                image_details: None,
+                citations: None,
+            });
+            continue;
+        } else if ct == UIA_GroupControlTypeId && cls.contains("presented-response-container") {
+            let md = find_descendant_by_class(ctx, &el, "markdown-main-panel");
+            let content_root = md.as_ref().unwrap_or(&el);
+            let text = extract_text(ctx, content_root, true);
+            let details = collect_image_details(ctx, content_root);
+            let citations = collect_citations(ctx, content_root);
+            scan.messages.push(ChatMessage {
+                role: MessageRole::Model,
+                text,
+                images: Some(details.len()),
+                image_details: if details.is_empty() { None } else { Some(details) },
+                citations: if citations.is_empty() { None } else { Some(citations) },
+            });
+            continue;
         }
-    } else if ct == UIA_GroupControlTypeId && cls.contains("user-query-bubble-with-background") {
-        let text = extract_text(ctx, el, false);
-        scan.messages.push(ChatMessage {
-            role: MessageRole::User,
-            text,
-            images: None,
-            image_details: None,
-            citations: None,
-        });
-        return;
-    } else if ct == UIA_GroupControlTypeId && cls.contains("presented-response-container") {
-        let md = find_descendant_by_class(ctx, el, "markdown-main-panel");
-        let content_root = md.as_ref().unwrap_or(el);
-        let text = extract_text(ctx, content_root, true);
-        let details = collect_image_details(ctx, content_root);
-        let citations = collect_citations(ctx, content_root);
-        scan.messages.push(ChatMessage {
-            role: MessageRole::Model,
-            text,
-            images: Some(details.len()),
-            image_details: if details.is_empty() { None } else { Some(details) },
-            citations: if citations.is_empty() { None } else { Some(citations) },
-        });
-        return;
-    }
 
-    let mut child = first_child(ctx, el);
-    while let Some(c) = child {
-        walk_snapshot(ctx, &c, scan);
-        child = next_sibling(ctx, &c);
+        let mut children = child_elements(ctx, &el);
+        children.reverse();
+        stack.extend(children);
     }
 }
 
 pub fn collect_images(ctx: &UiaCtx, root: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
     let mut list = Vec::new();
-    let mut child = first_child(ctx, root);
-    while let Some(c) = child {
+    let mut stack = child_elements(ctx, root);
+    stack.reverse();
+    while let Some(c) = stack.pop() {
         let cls = safe_class(&c);
-        if !cls.contains("cdk-visually-hidden") {
-            if safe_control_type(&c) == Some(UIA_ImageControlTypeId) {
-                list.push(c.clone());
-            } else {
-                list.extend(collect_images(ctx, &c));
-            }
+        if cls.contains("cdk-visually-hidden") {
+            continue;
         }
-        child = next_sibling(ctx, &c);
+        if safe_control_type(&c) == Some(UIA_ImageControlTypeId) {
+            list.push(c);
+        } else {
+            let mut children = child_elements(ctx, &c);
+            children.reverse();
+            stack.extend(children);
+        }
     }
     list
 }
@@ -581,10 +595,8 @@ pub fn collect_citations(ctx: &UiaCtx, root: &IUIAutomationElement) -> Vec<Strin
     sources
 }
 
-pub fn extract_text(ctx: &UiaCtx, el: &IUIAutomationElement, is_markdown: bool) -> String {
-    let mut sb = String::new();
-    append_text(ctx, el, &mut sb, is_markdown);
-    let raw = sb
+fn normalize_extracted_text(raw: &str) -> String {
+    let raw = raw
         .replace('\u{00a0}', " ")
         .replace("\r\n", "\n")
         .replace('\r', "\n");
@@ -593,107 +605,170 @@ pub fn extract_text(ctx: &UiaCtx, el: &IUIAutomationElement, is_markdown: bool) 
     raw.trim().to_string()
 }
 
-fn append_text(ctx: &UiaCtx, el: &IUIAutomationElement, sb: &mut String, is_markdown: bool) {
-    let Some(ct) = safe_control_type(el) else {
-        return;
-    };
-    let cls = safe_class(el);
-    let name = safe_name(el);
-
-    if cls.contains("cdk-visually-hidden") || cls.contains("screen-reader") {
-        return;
-    }
-    if ct == UIA_ButtonControlTypeId {
-        return;
-    }
-    if ct == UIA_TextControlTypeId {
-        if !name.is_empty() {
-            sb.push_str(&name);
-        }
-        return;
+pub fn extract_text(ctx: &UiaCtx, el: &IUIAutomationElement, is_markdown: bool) -> String {
+    enum TextStep {
+        Visit(IUIAutomationElement, bool),
+        EndBlockOrRow,
+        StartMarkdownChild(IUIAutomationElement, bool),
+        EndMarkdownChild {
+            before_len: usize,
+            add_paragraph_break: bool,
+        },
+        FinishCell,
     }
 
-    let is_block = ct == UIA_ListItemControlTypeId
-        || ct == UIA_ListControlTypeId
-        || ct == UIA_TableControlTypeId
-        || (ct == UIA_GroupControlTypeId && (cls.contains("code-block") || cls.contains("table-content")));
+    let mut cur_sb = String::new();
+    let mut sb_stack: Vec<String> = Vec::new();
+    let mut stack = vec![TextStep::Visit(el.clone(), is_markdown)];
 
-    let first = first_child(ctx, el);
-    let is_row = ct == UIA_DataItemControlTypeId
-        && first
-            .as_ref()
-            .and_then(safe_control_type)
-            == Some(UIA_DataItemControlTypeId);
-
-    if ct == UIA_DataItemControlTypeId && !is_row {
-        let cell = if !name.is_empty() {
-            name
-        } else {
-            extract_text(ctx, el, false)
-        };
-        if !cell.is_empty() {
-            if !sb.is_empty() && !sb.ends_with('\n') && !sb.ends_with('|') {
-                sb.push_str(" | ");
+    while let Some(step) = stack.pop() {
+        match step {
+            TextStep::EndBlockOrRow => {
+                if !cur_sb.is_empty() && !cur_sb.ends_with('\n') {
+                    cur_sb.push('\n');
+                }
             }
-            sb.push_str(&cell);
-        }
-        return;
-    }
-
-    if (is_block || is_row) && !sb.is_empty() && !sb.ends_with('\n') {
-        sb.push('\n');
-    }
-
-    let direct_markdown_child = is_markdown && cls.contains("markdown-main-panel");
-    if direct_markdown_child {
-        let mut children = Vec::new();
-        let mut cur = first;
-        while let Some(c) = cur {
-            cur = next_sibling(ctx, &c);
-            children.push(c);
-        }
-        for i in 0..children.len() {
-            let cur_el = &children[i];
-            let cur_ct = safe_control_type(cur_el);
-            if cur_ct == Some(UIA_TextControlTypeId) && safe_name(cur_el).trim().is_empty() {
-                continue;
+            TextStep::StartMarkdownChild(child_el, add_paragraph_break) => {
+                let before_len = cur_sb.len();
+                stack.push(TextStep::EndMarkdownChild {
+                    before_len,
+                    add_paragraph_break,
+                });
+                stack.push(TextStep::Visit(child_el, true));
             }
-            let before_len = sb.len();
-            append_text(ctx, cur_el, sb, is_markdown);
-            if sb.len() > before_len && cur_ct == Some(UIA_TextControlTypeId) {
-                let mut next_el = None;
-                for candidate in &children[i + 1..] {
-                    let nct = safe_control_type(candidate);
-                    if nct == Some(UIA_TextControlTypeId) && safe_name(candidate).trim().is_empty() {
-                        continue;
+            TextStep::EndMarkdownChild {
+                before_len,
+                add_paragraph_break,
+            } => {
+                if cur_sb.len() > before_len && add_paragraph_break {
+                    cur_sb.push_str("\n\n");
+                }
+            }
+            TextStep::FinishCell => {
+                let cell = normalize_extracted_text(&cur_sb);
+                cur_sb = sb_stack.pop().unwrap_or_default();
+                if !cell.is_empty() {
+                    if !cur_sb.is_empty() && !cur_sb.ends_with('\n') && !cur_sb.ends_with('|') {
+                        cur_sb.push_str(" | ");
                     }
-                    next_el = Some(candidate);
-                    break;
+                    cur_sb.push_str(&cell);
                 }
-                let mut same_line = false;
-                if let Some(nxt) = next_el
-                    && safe_control_type(nxt) == Some(UIA_TextControlTypeId)
-                    && let (Some(r1), Some(r2)) = (safe_rect(cur_el), safe_rect(nxt))
-                    && (r2.top - r1.top).abs() <= 4
-                {
-                    same_line = true;
+            }
+            TextStep::Visit(node, node_is_markdown) => {
+                let Some(ct) = safe_control_type(&node) else {
+                    continue;
+                };
+                let cls = safe_class(&node);
+                let name = safe_name(&node);
+
+                if cls.contains("cdk-visually-hidden") || cls.contains("screen-reader") {
+                    continue;
                 }
-                if !same_line {
-                    sb.push_str("\n\n");
+                if ct == UIA_ButtonControlTypeId {
+                    continue;
+                }
+                if ct == UIA_TextControlTypeId {
+                    if !name.is_empty() {
+                        cur_sb.push_str(&name);
+                    }
+                    continue;
+                }
+
+                let is_block = ct == UIA_ListItemControlTypeId
+                    || ct == UIA_ListControlTypeId
+                    || ct == UIA_TableControlTypeId
+                    || (ct == UIA_GroupControlTypeId
+                        && (cls.contains("code-block") || cls.contains("table-content")));
+
+                let first = first_child(ctx, &node);
+                let is_row = ct == UIA_DataItemControlTypeId
+                    && first
+                        .as_ref()
+                        .and_then(safe_control_type)
+                        == Some(UIA_DataItemControlTypeId);
+
+                if ct == UIA_DataItemControlTypeId && !is_row {
+                    if !name.is_empty() {
+                        if !cur_sb.is_empty() && !cur_sb.ends_with('\n') && !cur_sb.ends_with('|') {
+                            cur_sb.push_str(" | ");
+                        }
+                        cur_sb.push_str(&name);
+                    } else if let Some(first_c) = first {
+                        sb_stack.push(std::mem::take(&mut cur_sb));
+                        stack.push(TextStep::FinishCell);
+                        let mut children = Vec::new();
+                        let mut cur = Some(first_c);
+                        while let Some(c) = cur {
+                            cur = next_sibling(ctx, &c);
+                            children.push(c);
+                        }
+                        for c in children.into_iter().rev() {
+                            stack.push(TextStep::Visit(c, false));
+                        }
+                    }
+                    continue;
+                }
+
+                if (is_block || is_row) && !cur_sb.is_empty() && !cur_sb.ends_with('\n') {
+                    cur_sb.push('\n');
+                }
+                if is_block || is_row {
+                    stack.push(TextStep::EndBlockOrRow);
+                }
+
+                let mut children = Vec::new();
+                let mut cur = first;
+                while let Some(c) = cur {
+                    cur = next_sibling(ctx, &c);
+                    children.push(c);
+                }
+
+                let direct_markdown_child = node_is_markdown && cls.contains("markdown-main-panel");
+                if direct_markdown_child {
+                    for i in (0..children.len()).rev() {
+                        let cur_el = &children[i];
+                        let cur_ct = safe_control_type(cur_el);
+                        if cur_ct == Some(UIA_TextControlTypeId) && safe_name(cur_el).trim().is_empty() {
+                            continue;
+                        }
+                        let mut add_paragraph_break = false;
+                        if cur_ct == Some(UIA_TextControlTypeId) {
+                            let mut next_el = None;
+                            for candidate in &children[i + 1..] {
+                                let nct = safe_control_type(candidate);
+                                if nct == Some(UIA_TextControlTypeId) && safe_name(candidate).trim().is_empty() {
+                                    continue;
+                                }
+                                next_el = Some(candidate);
+                                break;
+                            }
+                            let mut same_line = false;
+                            if let Some(nxt) = next_el
+                                && safe_control_type(nxt) == Some(UIA_TextControlTypeId)
+                                && let (Some(r1), Some(r2)) = (safe_rect(cur_el), safe_rect(nxt))
+                                && (r2.top - r1.top).abs() <= 4
+                            {
+                                same_line = true;
+                            }
+                            if !same_line {
+                                add_paragraph_break = true;
+                            }
+                        }
+                        stack.push(TextStep::StartMarkdownChild(
+                            cur_el.clone(),
+                            add_paragraph_break,
+                        ));
+                    }
+                } else {
+                    for c in children.into_iter().rev() {
+                        stack.push(TextStep::Visit(c, node_is_markdown));
+                    }
                 }
             }
         }
-    } else {
-        let mut child = first;
-        while let Some(c) = child {
-            append_text(ctx, &c, sb, is_markdown);
-            child = next_sibling(ctx, &c);
-        }
     }
 
-    if (is_block || is_row) && !sb.is_empty() && !sb.ends_with('\n') {
-        sb.push('\n');
-    }
+    normalize_extracted_text(&cur_sb)
 }
 
 #[cfg(test)]

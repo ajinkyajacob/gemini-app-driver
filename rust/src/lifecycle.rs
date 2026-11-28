@@ -9,7 +9,7 @@ use crate::driver::cdp::{
 };
 use crate::driver::uia::{UiaBackend, is_uia_alive, wait_for_uia};
 use crate::driver::{
-    AskOptions, AskResult, AttachResult, AuthStatusResult, ConversationsResult,
+    AddToNotebookResult, AskOptions, AskResult, AttachResult, AuthStatusResult, ConversationsResult,
     DeleteNotebookResult, GeminiDriver, LoginResult, ModeResult, ModelsResult, NewChatResult,
     NewNotebookResult, NotebookChatsResult, NotebooksResult, OpenConversationResult,
     OpenNotebookChatResult, OpenNotebookResult, PageSnapshot, RenameNotebookResult,
@@ -197,6 +197,17 @@ impl AnyDriver {
         match self {
             Self::Cdp(d) => d.delete_notebook().await,
             Self::Uia(d) => d.delete_notebook().await,
+        }
+    }
+
+    pub async fn add_to_notebook(
+        &self,
+        notebook: &str,
+        conversation: Option<&str>,
+    ) -> Result<AddToNotebookResult> {
+        match self {
+            Self::Cdp(d) => d.add_to_notebook(notebook, conversation).await,
+            Self::Uia(d) => d.add_to_notebook(notebook, conversation).await,
         }
     }
 

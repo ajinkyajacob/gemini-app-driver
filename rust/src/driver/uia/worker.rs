@@ -11,10 +11,12 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation3, IUIAutomationScrollItemPattern,
-    UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId,
-    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_ScrollItemPatternId,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation3, IUIAutomationElement,
+    IUIAutomationScrollItemPattern, IUIAutomationScrollPattern, ScrollAmount_LargeIncrement,
+    ScrollAmount_NoAmount, UIA_EditControlTypeId, UIA_GroupControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId, UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollItemPatternId,
+    UIA_ScrollPatternId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -31,17 +33,17 @@ use crate::driver::uia::actions::{
 };
 use crate::driver::uia::screenshot::{capture_window_rgba, crop_rgba, encode_png};
 use crate::driver::uia::tree::{
-    UiaCtx, collect_images, find_all_by_control_type, find_button_by_name, find_button_by_regex,
-    find_descendant_by_class, find_docs, find_edit,
+    UiaCtx, collect_images, find_all_by_control_type, find_button_by_name, find_button_by_prefix,
+    find_button_by_regex, find_descendant_by_class, find_docs, find_edit,
     find_first_by_control_type, find_gemini_window, find_hyperlink_by_name,
     find_hyperlink_by_url_regex, get_value, require_gemini_doc, require_gemini_window, safe_class,
     safe_hwnd, safe_name, scan_document, set_value,
 };
 use crate::driver::{
-    AttachResult, BackendAuthSnapshot, ConversationItem, ConversationsResult,
+    AddToNotebookResult, AttachResult, BackendAuthSnapshot, ConversationItem, ConversationsResult,
     DeleteNotebookResult, ImageDetail, ModelsResult, NewNotebookResult, NotebookChatsResult,
-    NotebookItem, NotebooksResult, PageSnapshot, RenameNotebookResult,
-    SetModelResult, SetToolResult, StopResult, ThinkingInfo, ToolsResult,
+    NotebookItem, NotebooksResult, PageSnapshot, RenameNotebookResult, SetModelResult,
+    SetToolResult, StopResult, ThinkingInfo, ToolsResult,
 };
 use crate::error::{AuthState, DriverError, Result};
 use crate::process::find_gemini_pids;
@@ -126,6 +128,7 @@ pub enum UiaOp {
     NewNotebook { name: String },
     RenameNotebook { name: String },
     DeleteNotebook,
+    AddToNotebook { notebook: String },
     Stop,
     Screenshot,
     ExtractImages { dir: PathBuf, message_index: isize },
@@ -153,6 +156,7 @@ pub enum UiaReply {
     NewNotebook(NewNotebookResult),
     RenameNotebook(RenameNotebookResult),
     DeleteNotebook(DeleteNotebookResult),
+    AddToNotebook(AddToNotebookResult),
     Stop(StopResult),
     Bytes(Vec<u8>),
     Images(Vec<ImageDetail>),
@@ -282,6 +286,9 @@ fn dispatch_op(ctx: &UiaCtx, op: UiaOp) -> Result<UiaReply> {
             Ok(UiaReply::RenameNotebook(op_rename_notebook(ctx, &name)?))
         }
         UiaOp::DeleteNotebook => Ok(UiaReply::DeleteNotebook(op_delete_notebook(ctx)?)),
+        UiaOp::AddToNotebook { notebook } => {
+            Ok(UiaReply::AddToNotebook(op_add_to_notebook(ctx, &notebook)?))
+        }
         UiaOp::Stop => Ok(UiaReply::Stop(op_stop(ctx)?)),
         UiaOp::Screenshot => Ok(UiaReply::Bytes(op_screenshot(ctx)?)),
         UiaOp::ExtractImages { dir, message_index } => {
@@ -811,6 +818,65 @@ fn op_attach(ctx: &UiaCtx, paths: &[PathBuf]) -> Result<AttachResult> {
     })
 }
 
+fn scroll_sidebar_anchor(ctx: &UiaCtx, anchor: &IUIAutomationElement) -> bool {
+    let mut scrolled = false;
+    if let Ok(item_pat) = unsafe {
+        anchor.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
+    } && unsafe { item_pat.ScrollIntoView().is_ok() }
+    {
+        scrolled = true;
+    }
+
+    let mut cur = anchor.clone();
+    for _ in 0..8 {
+        let Ok(parent) = (unsafe { ctx.walker.GetParentElement(&cur) }) else {
+            break;
+        };
+        if let Ok(scroll_pat) = unsafe {
+            parent.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+        } {
+            let can_v = unsafe { scroll_pat.CurrentVerticallyScrollable() }
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
+            if can_v {
+                let moved = unsafe {
+                    scroll_pat.SetScrollPercent(-1.0, 100.0).is_ok()
+                        || scroll_pat
+                            .Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement)
+                            .is_ok()
+                };
+                if moved {
+                    scrolled = true;
+                }
+                break;
+            }
+        }
+        cur = parent;
+    }
+    scrolled
+}
+
+fn wait_for_more_conv_links(
+    ctx: &UiaCtx,
+    doc: &IUIAutomationElement,
+    prev_seen: &HashSet<String>,
+    timeout_ms: u64,
+) {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(200));
+        for link in find_all_by_control_type(ctx, doc, UIA_HyperlinkControlTypeId) {
+            let val = get_value(&link).unwrap_or_default();
+            if let Some(caps) = RE_CONV_LINK.captures(&val) {
+                let key = caps[2].to_ascii_lowercase();
+                if !prev_seen.contains(&key) && !safe_name(&link).trim().is_empty() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 fn op_conversations(ctx: &UiaCtx, limit: usize) -> Result<ConversationsResult> {
     let doc = require_gemini_doc(ctx)?;
     ensure_sidebar_open(ctx, &doc);
@@ -818,26 +884,55 @@ fn op_conversations(ctx: &UiaCtx, limit: usize) -> Result<ConversationsResult> {
 
     let mut items = Vec::new();
     let mut seen = HashSet::new();
-    for link in find_all_by_control_type(ctx, &doc, UIA_HyperlinkControlTypeId) {
-        let val = get_value(&link).unwrap_or_default();
-        let Some(caps) = RE_CONV_LINK.captures(&val) else {
-            continue;
-        };
-        let href = caps[1].to_string();
-        let id = caps[2].to_string();
-        let key = id.to_ascii_lowercase();
-        if seen.contains(&key) {
-            continue;
+    let mut idle_scrolls = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(180);
+
+    for pass in 0..200 {
+        let mut added = 0usize;
+        let mut last_link: Option<IUIAutomationElement> = None;
+
+        for link in find_all_by_control_type(ctx, &doc, UIA_HyperlinkControlTypeId) {
+            let val = get_value(&link).unwrap_or_default();
+            let Some(caps) = RE_CONV_LINK.captures(&val) else {
+                continue;
+            };
+            let href = caps[1].to_string();
+            let id = caps[2].to_string();
+            let key = id.to_ascii_lowercase();
+            let title = safe_name(&link).trim().to_string();
+            if title.is_empty() {
+                continue;
+            }
+            last_link = Some(link);
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.insert(key);
+            items.push(ConversationItem { id, title, href });
+            added += 1;
+            if items.len() >= limit {
+                break;
+            }
         }
-        let title = safe_name(&link).trim().to_string();
-        if title.is_empty() {
-            continue;
-        }
-        seen.insert(key);
-        items.push(ConversationItem { id, title, href });
-        if items.len() >= limit {
+
+        if items.len() >= limit || Instant::now() >= deadline {
             break;
         }
+        if pass > 0 && added == 0 {
+            idle_scrolls += 1;
+            if idle_scrolls >= 3 {
+                break;
+            }
+        } else {
+            idle_scrolls = 0;
+        }
+        let Some(anchor) = last_link else {
+            break;
+        };
+        if !scroll_sidebar_anchor(ctx, &anchor) {
+            break;
+        }
+        wait_for_more_conv_links(ctx, &doc, &seen, 2200);
     }
 
     Ok(ConversationsResult {
@@ -851,37 +946,74 @@ fn op_open_conversation(ctx: &UiaCtx, query: &str) -> Result<ConversationItem> {
     wait_for_sidebar_links(ctx, &doc, &RE_CONV_SIDEBAR, 5000);
 
     let needle = query.trim().to_ascii_lowercase();
+    let is_id_query = needle.len() >= 8 && needle.chars().all(|c| c.is_ascii_hexdigit());
     let mut sample = Vec::new();
+    let mut seen = HashSet::new();
     let mut by_id = None;
     let mut exact = None;
     let mut partial = None;
+    let mut idle_scrolls = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(180);
 
-    for link in find_all_by_control_type(ctx, &doc, UIA_HyperlinkControlTypeId) {
-        let val = get_value(&link).unwrap_or_default();
-        let Some(caps) = RE_CONV_LINK.captures(&val) else {
-            continue;
+    for pass in 0..200 {
+        let mut added = 0usize;
+        let mut last_link: Option<IUIAutomationElement> = None;
+
+        for link in find_all_by_control_type(ctx, &doc, UIA_HyperlinkControlTypeId) {
+            let val = get_value(&link).unwrap_or_default();
+            let Some(caps) = RE_CONV_LINK.captures(&val) else {
+                continue;
+            };
+            let href = caps[1].to_string();
+            let id = caps[2].to_string();
+            let key = id.to_ascii_lowercase();
+            let title = safe_name(&link).trim().to_string();
+            if title.is_empty() {
+                continue;
+            }
+            last_link = Some(link.clone());
+            if seen.insert(key) {
+                added += 1;
+                if sample.len() < 10 {
+                    sample.push(format!("- {title} ({id})"));
+                }
+            }
+            let meta = ConversationItem {
+                id: id.clone(),
+                title: title.clone(),
+                href,
+            };
+            if id.eq_ignore_ascii_case(&needle) {
+                by_id = Some((link, meta));
+                break;
+            } else if exact.is_none() && title.eq_ignore_ascii_case(&needle) {
+                exact = Some((link, meta));
+            } else if partial.is_none() && title.to_ascii_lowercase().contains(&needle) {
+                partial = Some((link, meta));
+            }
+        }
+
+        if by_id.is_some()
+            || (!is_id_query && (exact.is_some() || partial.is_some()))
+            || Instant::now() >= deadline
+        {
+            break;
+        }
+        if pass > 0 && added == 0 {
+            idle_scrolls += 1;
+            if idle_scrolls >= 3 {
+                break;
+            }
+        } else {
+            idle_scrolls = 0;
+        }
+        let Some(anchor) = last_link else {
+            break;
         };
-        let href = caps[1].to_string();
-        let id = caps[2].to_string();
-        let title = safe_name(&link).trim().to_string();
-        if title.is_empty() {
-            continue;
+        if !scroll_sidebar_anchor(ctx, &anchor) {
+            break;
         }
-        if sample.len() < 10 {
-            sample.push(format!("- {title} ({id})"));
-        }
-        let meta = ConversationItem {
-            id: id.clone(),
-            title: title.clone(),
-            href,
-        };
-        if id.eq_ignore_ascii_case(&needle) {
-            by_id = Some((link, meta));
-        } else if exact.is_none() && title.eq_ignore_ascii_case(&needle) {
-            exact = Some((link, meta));
-        } else if partial.is_none() && title.to_ascii_lowercase().contains(&needle) {
-            partial = Some((link, meta));
-        }
+        wait_for_more_conv_links(ctx, &doc, &seen, 2200);
     }
 
     let Some((target, item)) = by_id.or(exact).or(partial) else {
@@ -1037,7 +1169,9 @@ fn op_new_notebook(ctx: &UiaCtx, name: &str) -> Result<NewNotebookResult> {
     }
     let doc = require_gemini_doc(ctx)?;
     ensure_sidebar_open(ctx, &doc);
+    wait_for_sidebar_links(ctx, &doc, &RE_CONV_SIDEBAR, 5000);
     ensure_notebooks_expanded(ctx, &doc);
+    wait_for_sidebar_links(ctx, &doc, &RE_NEW_NB_LINK, 4000);
 
     let link = find_hyperlink_by_url_regex(ctx, &doc, &RE_NEW_NB_LINK)
         .or_else(|| find_hyperlink_by_name(ctx, &doc, "New notebook"))
@@ -1172,6 +1306,166 @@ fn op_delete_notebook(ctx: &UiaCtx) -> Result<DeleteNotebookResult> {
         }
     }
     Err(DriverError::Other("Notebook still open after delete.".to_string()))
+}
+
+fn op_add_to_notebook(ctx: &UiaCtx, notebook: &str) -> Result<AddToNotebookResult> {
+    let wanted = notebook.trim();
+    if wanted.is_empty() {
+        return Err(DriverError::InvalidInput(
+            "notebook name or id is required".to_string(),
+        ));
+    }
+    let doc = require_gemini_doc(ctx)?;
+    let url = get_value(&doc).unwrap_or_default();
+    let Some(conv_caps) = RE_CONV_URL.captures(&url) else {
+        return Err(DriverError::InvalidInput(
+            "Open a conversation first (run open or pass --conversation).".to_string(),
+        ));
+    };
+    let conversation_id = conv_caps[1].to_string();
+
+    // Resolve UUID or partial title against sidebar notebooks if present.
+    let mut target_title = wanted.to_string();
+    let mut resolved_id: Option<String> = None;
+    let needle = wanted.to_ascii_lowercase();
+    let resolve_from_links = |ctx: &UiaCtx, doc: &windows::Win32::UI::Accessibility::IUIAutomationElement| -> (Option<String>, Option<String>) {
+        let mut t = None;
+        let mut id_out = None;
+        for link in find_all_by_control_type(ctx, doc, UIA_HyperlinkControlTypeId) {
+            let val = get_value(&link).unwrap_or_default();
+            let Some(caps) = RE_NB_LINK.captures(&val) else {
+                continue;
+            };
+            let nb_id = caps[2].to_string();
+            let title = safe_name(&link).trim().to_string();
+            if title.is_empty() {
+                continue;
+            }
+            if nb_id.eq_ignore_ascii_case(&needle) || title.eq_ignore_ascii_case(&needle) {
+                return (Some(title), Some(nb_id));
+            }
+            if id_out.is_none() && title.to_ascii_lowercase().contains(&needle) {
+                t = Some(title);
+                id_out = Some(nb_id);
+            }
+        }
+        (t, id_out)
+    };
+    if let (Some(t), Some(id_found)) = resolve_from_links(ctx, &doc) {
+        target_title = t;
+        resolved_id = Some(id_found);
+    } else if wanted.len() == 36 && wanted.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        ensure_sidebar_open(ctx, &doc);
+        ensure_notebooks_expanded(ctx, &doc);
+        wait_for_sidebar_links(ctx, &doc, &RE_NB_SIDEBAR, 4000);
+        if let (Some(t), Some(id_found)) = resolve_from_links(ctx, &doc) {
+            target_title = t;
+            resolved_id = Some(id_found);
+        }
+    }
+
+    let menu_btn_deadline = Instant::now() + Duration::from_millis(2500);
+    let mut actions_btn = find_button_by_prefix(ctx, &doc, "Open menu for conversation actions");
+    while actions_btn.is_none() && Instant::now() < menu_btn_deadline {
+        thread::sleep(Duration::from_millis(200));
+        actions_btn = find_button_by_prefix(ctx, &doc, "Open menu for conversation actions");
+    }
+    let actions_btn = actions_btn.ok_or_else(|| {
+        DriverError::Other("Conversation actions menu button was not found.".to_string())
+    })?;
+    invoke_element(&actions_btn)?;
+
+    let mut add_item = None;
+    let menu_deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < menu_deadline {
+        thread::sleep(Duration::from_millis(200));
+        add_item = find_all_by_control_type(ctx, &doc, UIA_MenuItemControlTypeId)
+            .into_iter()
+            .find(|mi| safe_name(mi).trim().eq_ignore_ascii_case("Add to notebook"));
+        if add_item.is_some() {
+            break;
+        }
+    }
+    let Some(add_item) = add_item else {
+        close_open_menus(ctx, &doc, Some(&actions_btn));
+        return Err(DriverError::Other(
+            "Could not find \"Add to notebook\" in conversation menu.".to_string(),
+        ));
+    };
+    invoke_element(&add_item)?;
+
+    let mut move_dlg = None;
+    let dlg_deadline = Instant::now() + Duration::from_millis(4000);
+    while Instant::now() < dlg_deadline {
+        thread::sleep(Duration::from_millis(200));
+        move_dlg = find_all_by_control_type(ctx, &doc, UIA_WindowControlTypeId)
+            .into_iter()
+            .find(|w| safe_name(w).trim().eq_ignore_ascii_case("Move chat"));
+        if move_dlg.is_some() {
+            break;
+        }
+    }
+    let move_dlg = move_dlg.ok_or_else(|| {
+        DriverError::Other("\"Move chat\" dialog did not appear.".to_string())
+    })?;
+
+    let target_low = target_title.to_ascii_lowercase();
+    let mut exact = None;
+    let mut partial = None;
+    let mut available = Vec::new();
+    for item in find_all_by_control_type(ctx, &move_dlg, UIA_ListItemControlTypeId) {
+        let name = safe_name(&item).trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        available.push(name.clone());
+        let n_low = name.to_ascii_lowercase();
+        if n_low == target_low {
+            exact = Some((item, name));
+            break;
+        }
+        if partial.is_none() && (n_low.contains(&target_low) || target_low.contains(&n_low)) {
+            partial = Some((item, name));
+        }
+    }
+
+    let Some((target_el, matched_name)) = exact.or(partial) else {
+        if let Some(close_btn) = find_button_by_prefix(ctx, &move_dlg, "Close") {
+            let _ = invoke_element(&close_btn);
+        }
+        return Err(DriverError::InvalidInput(format!(
+            "No notebook matched \"{wanted}\" in Move chat dialog. Available: {}",
+            available.join(", ")
+        )));
+    };
+    invoke_element(&target_el)?;
+
+    let close_deadline = Instant::now() + Duration::from_millis(5000);
+    let mut closed = false;
+    while Instant::now() < close_deadline {
+        thread::sleep(Duration::from_millis(200));
+        let still_open = find_all_by_control_type(ctx, &doc, UIA_WindowControlTypeId)
+            .into_iter()
+            .any(|w| safe_name(&w).trim().eq_ignore_ascii_case("Move chat"));
+        if !still_open {
+            closed = true;
+            break;
+        }
+    }
+    if !closed {
+        return Err(DriverError::Other(
+            "\"Move chat\" dialog did not close after selecting notebook.".to_string(),
+        ));
+    }
+    thread::sleep(Duration::from_millis(400));
+
+    Ok(AddToNotebookResult {
+        moved: true,
+        notebook: matched_name,
+        notebook_id: resolved_id,
+        conversation_id,
+        url,
+    })
 }
 
 fn op_stop(ctx: &UiaCtx) -> Result<StopResult> {

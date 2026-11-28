@@ -1,7 +1,9 @@
 pub mod cdp;
 pub mod uia;
 
+use std::collections::hash_map::DefaultHasher;
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +17,7 @@ use crate::pacing::{PacingConfig, jitter, record_prompt, wait_for_prompt_gap, wi
 pub const DEFAULT_ASK_TIMEOUT_MS: u64 = 180_000;
 pub const DEFAULT_READY_TIMEOUT_MS: u64 = 25_000;
 pub const DEFAULT_LOGIN_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_OPEN_CONVERSATION_TIMEOUT_MS: u64 = 15_000;
 
 pub fn normalize_text(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -348,6 +351,17 @@ pub struct DeleteNotebookResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AddToNotebookResult {
+    pub moved: bool,
+    pub notebook: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notebook_id: Option<String>,
+    pub conversation_id: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StopResult {
     pub stopped: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -379,7 +393,10 @@ pub trait TransportBackend: Send + Sync {
     async fn set_tool(&self, name: &str, enabled: bool) -> Result<SetToolResult>;
     async fn attach_files(&self, files: &[PathBuf]) -> Result<AttachResult>;
     async fn conversations(&self, limit: usize) -> Result<ConversationsResult>;
-    async fn open_conversation(&self, query: &str) -> Result<OpenConversationResult>;
+    async fn open_conversation(&self, query: &str) -> Result<ConversationItem>;
+    fn snapshot_poll_interval(&self) -> Duration {
+        Duration::from_millis(350)
+    }
     async fn notebooks(&self, limit: usize) -> Result<NotebooksResult>;
     async fn open_notebook(&self, query: &str) -> Result<OpenNotebookResult>;
     async fn notebook_chats(&self, notebook_id: &str) -> Result<NotebookChatsResult>;
@@ -387,6 +404,7 @@ pub trait TransportBackend: Send + Sync {
     async fn new_notebook(&self, name: &str) -> Result<NewNotebookResult>;
     async fn rename_notebook(&self, name: &str) -> Result<RenameNotebookResult>;
     async fn delete_notebook(&self) -> Result<DeleteNotebookResult>;
+    async fn add_to_notebook(&self, notebook: &str) -> Result<AddToNotebookResult>;
     async fn stop(&self) -> Result<StopResult>;
     async fn screenshot_bytes(&self) -> Result<Vec<u8>>;
     async fn extract_response_images(&self, _dir: &Path, _message_index: isize) -> Result<Vec<ImageDetail>> {
@@ -893,9 +911,12 @@ impl<B: TransportBackend> GeminiDriver<B> {
 
     pub async fn open_conversation(&self, query: &str) -> Result<OpenConversationResult> {
         self.locked(|| async {
-            self.ready_impl(DEFAULT_READY_TIMEOUT_MS).await?;
-            let mut res = self.backend.open_conversation(query).await?;
-            if let Some(last) = res.messages.last_mut()
+            let before = self.ready_impl(DEFAULT_READY_TIMEOUT_MS).await?;
+            let found = self.backend.open_conversation(query).await?;
+            let mut snap = self
+                .settle_conversation(&before, &found, DEFAULT_OPEN_CONVERSATION_TIMEOUT_MS, false)
+                .await?;
+            if let Some(last) = snap.messages.last_mut()
                 && last.role == MessageRole::Model
                 && last.images.unwrap_or(0) > 0
             {
@@ -906,9 +927,97 @@ impl<B: TransportBackend> GeminiDriver<B> {
                     last.image_details = Some(captured);
                 }
             }
-            Ok(res)
+            Ok(OpenConversationResult {
+                conversation: found,
+                messages: snap.messages,
+                url: snap.url,
+            })
         })
         .await
+    }
+
+    async fn settle_conversation(
+        &self,
+        before: &PageSnapshot,
+        found: &ConversationItem,
+        timeout_ms: u64,
+        require_editor: bool,
+    ) -> Result<PageSnapshot> {
+        let before_fp = SnapshotFingerprint::from_snapshot(before);
+        let poll_interval = self.backend.snapshot_poll_interval();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+
+        let mut prev_key: Option<SettleStateKey> = None;
+        let mut stable_since: Option<tokio::time::Instant> = None;
+        let mut first_poll = true;
+
+        loop {
+            let snap = self.backend.snapshot().await?;
+            if is_sign_in_url(&snap.url) {
+                return Err(DriverError::sign_in_required(
+                    format!("Gemini is asking for a Google sign-in ({}). {SIGN_IN_HINT}", snap.url),
+                    Some(snap.url),
+                ));
+            }
+
+            let snap_fp = SnapshotFingerprint::from_snapshot(&snap);
+            let target_matches = snap.conversation_id.as_deref() == Some(found.id.as_str());
+            let stale_dom = before_fp.conversation_id.as_deref() != Some(found.id.as_str())
+                && before_fp.msg_len > 0
+                && snap_fp.same_messages(&before_fp);
+
+            let empty_model_skeleton = snap.messages.last().is_some_and(|m| {
+                m.role == MessageRole::Model && m.text.trim().is_empty() && m.images.unwrap_or(0) == 0
+            });
+            let editor_ok = !require_editor || snap.editor_text.is_some();
+
+            if first_poll
+                && before_fp.conversation_id.as_deref() == Some(found.id.as_str())
+                && target_matches
+                && snap_fp == before_fp
+                && !snap.streaming
+                && !empty_model_skeleton
+                && editor_ok
+            {
+                return Ok(snap);
+            }
+            first_poll = false;
+
+            let now = tokio::time::Instant::now();
+            if target_matches && !stale_dom && !snap.streaming && !empty_model_skeleton && editor_ok {
+                let key = SettleStateKey::from_snapshot(&snap);
+                let since = if prev_key.as_ref() == Some(&key) {
+                    stable_since.unwrap_or(now)
+                } else {
+                    prev_key = Some(key);
+                    now
+                };
+                stable_since = Some(since);
+
+                let quiesce_ms = match snap.messages.len() {
+                    0 => 2500,
+                    1 => 1600,
+                    _ => 450,
+                };
+                if now.duration_since(since) >= Duration::from_millis(quiesce_ms) {
+                    return Ok(snap);
+                }
+            } else {
+                prev_key = None;
+                stable_since = None;
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                if snap.conversation_id.as_deref() == Some(found.id.as_str()) && !stale_dom {
+                    return Ok(snap);
+                }
+                return Err(DriverError::Timeout(format!(
+                    "Timed out waiting for conversation \"{}\" ({}) to open (current url: {}).",
+                    found.title, found.id, snap.url
+                )));
+            }
+            tokio::time::sleep(poll_interval).await;
+        }
     }
 
     pub async fn notebooks(&self, limit: usize) -> Result<NotebooksResult> {
@@ -963,6 +1072,36 @@ impl<B: TransportBackend> GeminiDriver<B> {
         self.locked(|| self.backend.delete_notebook()).await
     }
 
+    pub async fn add_to_notebook(
+        &self,
+        notebook: &str,
+        conversation: Option<&str>,
+    ) -> Result<AddToNotebookResult> {
+        let nb = notebook.trim();
+        if nb.is_empty() {
+            return Err(DriverError::InvalidInput(
+                "notebook name or id is required".to_string(),
+            ));
+        }
+        let conv_opt = conversation.map(str::trim).filter(|s| !s.is_empty());
+        self.locked(|| async {
+            if let Some(conv) = conv_opt {
+                let before = self.ready_impl(DEFAULT_READY_TIMEOUT_MS).await?;
+                let found = self.backend.open_conversation(conv).await?;
+                let _ = self
+                    .settle_conversation(
+                        &before,
+                        &found,
+                        DEFAULT_OPEN_CONVERSATION_TIMEOUT_MS,
+                        false,
+                    )
+                    .await?;
+            }
+            self.backend.add_to_notebook(nb).await
+        })
+        .await
+    }
+
     pub async fn stop(&self) -> Result<StopResult> {
         self.locked(|| self.backend.stop()).await
     }
@@ -978,6 +1117,64 @@ impl<B: TransportBackend> GeminiDriver<B> {
     pub fn dispose(&self) {
         self.backend.dispose();
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotFingerprint {
+    conversation_id: Option<String>,
+    msg_len: usize,
+    first_hash: Option<u64>,
+    last_hash: Option<u64>,
+}
+
+impl SnapshotFingerprint {
+    fn from_snapshot(snap: &PageSnapshot) -> Self {
+        Self {
+            conversation_id: snap.conversation_id.clone(),
+            msg_len: snap.messages.len(),
+            first_hash: snap.messages.first().map(hash_message),
+            last_hash: snap.messages.last().map(hash_message),
+        }
+    }
+
+    fn same_messages(&self, other: &Self) -> bool {
+        self.msg_len == other.msg_len
+            && self.first_hash == other.first_hash
+            && self.last_hash == other.last_hash
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SettleStateKey {
+    conversation_id: Option<String>,
+    msg_len: usize,
+    last_text_len: usize,
+    last_images: usize,
+    streaming: bool,
+}
+
+impl SettleStateKey {
+    fn from_snapshot(snap: &PageSnapshot) -> Self {
+        let last = snap.messages.last();
+        Self {
+            conversation_id: snap.conversation_id.clone(),
+            msg_len: snap.messages.len(),
+            last_text_len: last.map(|m| m.text.len()).unwrap_or(0),
+            last_images: last.and_then(|m| m.images).unwrap_or(0),
+            streaming: snap.streaming,
+        }
+    }
+}
+
+fn hash_message(msg: &ChatMessage) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    match msg.role {
+        MessageRole::User => 0u8.hash(&mut hasher),
+        MessageRole::Model => 1u8.hash(&mut hasher),
+    }
+    msg.images.unwrap_or(0).hash(&mut hasher);
+    msg.text.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[cfg(test)]
@@ -1070,8 +1267,17 @@ mod tests {
         async fn conversations(&self, _limit: usize) -> Result<ConversationsResult> {
             unreachable!()
         }
-        async fn open_conversation(&self, _query: &str) -> Result<OpenConversationResult> {
-            unreachable!()
+        async fn open_conversation(&self, query: &str) -> Result<ConversationItem> {
+            let id = if query.trim().is_empty() {
+                "target123".to_string()
+            } else {
+                query.trim().to_string()
+            };
+            Ok(ConversationItem {
+                id: id.clone(),
+                title: format!("Chat {id}"),
+                href: format!("/app/{id}"),
+            })
         }
         async fn notebooks(&self, _limit: usize) -> Result<NotebooksResult> {
             unreachable!()
@@ -1092,6 +1298,9 @@ mod tests {
             unreachable!()
         }
         async fn delete_notebook(&self) -> Result<DeleteNotebookResult> {
+            unreachable!()
+        }
+        async fn add_to_notebook(&self, _notebook: &str) -> Result<AddToNotebookResult> {
             unreachable!()
         }
         async fn stop(&self) -> Result<StopResult> {
@@ -1152,5 +1361,138 @@ mod tests {
     #[test]
     fn normalize_text_collapses_whitespace() {
         assert_eq!(normalize_text("  hello\n\t world  "), "hello world");
+    }
+
+    fn snap_for(id: Option<&str>, messages: Vec<ChatMessage>, streaming: bool) -> PageSnapshot {
+        PageSnapshot {
+            url: match id {
+                Some(v) => format!("https://gemini.google.com/app/{v}"),
+                None => "https://gemini.google.com/app".to_string(),
+            },
+            conversation_id: id.map(ToOwned::to_owned),
+            notebook_id: None,
+            editor_text: Some(String::new()),
+            editor_empty: Some(true),
+            editor_placeholder: Some("Ask Gemini".to_string()),
+            streaming,
+            messages,
+            model: Some("Neon".to_string()),
+            mode: None,
+            mode_options: Vec::new(),
+            account: Some("user@example.com".to_string()),
+        }
+    }
+
+    fn user_msg(text: &str) -> ChatMessage {
+        ChatMessage {
+            role: MessageRole::User,
+            text: text.into(),
+            images: None,
+            image_details: None,
+            citations: None,
+        }
+    }
+
+    fn model_msg(text: &str) -> ChatMessage {
+        ChatMessage {
+            role: MessageRole::Model,
+            text: text.into(),
+            images: Some(0),
+            image_details: None,
+            citations: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_conversation_rejects_stale_dom_until_target_messages_load() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = PacingConfig::with_state_dir(tmp.path().to_path_buf());
+        cfg.humanize = false;
+
+        let old_msgs = vec![user_msg("old q"), model_msg("old a")];
+        let new_msgs = vec![user_msg("new q"), model_msg("new a")];
+        let backend = MockBackend::with_snapshots(vec![
+            snap_for(Some("old1"), old_msgs.clone(), false),
+            snap_for(Some("target123"), old_msgs, false),
+            snap_for(Some("target123"), new_msgs, false),
+        ]);
+        let driver = GeminiDriver::new(backend, cfg, Arc::new(|_| {}));
+        let res = driver.open_conversation("target123").await.unwrap();
+        assert_eq!(res.conversation.id, "target123");
+        assert_eq!(res.messages.len(), 2);
+        assert_eq!(res.messages[0].text, "new q");
+        assert_eq!(res.messages[1].text, "new a");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_conversation_waits_past_600ms_for_slow_model_reply() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = PacingConfig::with_state_dir(tmp.path().to_path_buf());
+        cfg.humanize = false;
+
+        // ready_impl (before) + 3 polls (1050ms > 600ms) with only user bubble, then model reply mounts.
+        let one_msg = vec![user_msg("slow question")];
+        let two_msgs = vec![user_msg("slow question"), model_msg("delayed answer")];
+        let backend = MockBackend::with_snapshots(vec![
+            snap_for(None, Vec::new(), false),
+            snap_for(Some("target123"), one_msg.clone(), false),
+            snap_for(Some("target123"), one_msg.clone(), false),
+            snap_for(Some("target123"), one_msg, false),
+            snap_for(Some("target123"), two_msgs, false),
+        ]);
+        let driver = GeminiDriver::new(backend, cfg, Arc::new(|_| {}));
+        let res = driver.open_conversation("target123").await.unwrap();
+        assert_eq!(res.messages.len(), 2);
+        assert_eq!(res.messages[1].text, "delayed answer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_conversation_settles_genuine_single_message_chat_quickly() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = PacingConfig::with_state_dir(tmp.path().to_path_buf());
+        cfg.humanize = false;
+
+        let backend = MockBackend::with_snapshots(vec![
+            snap_for(None, Vec::new(), false),
+            snap_for(Some("single1"), vec![user_msg("only user")], false),
+        ]);
+        let driver = GeminiDriver::new(backend, cfg, Arc::new(|_| {}));
+        let start = tokio::time::Instant::now();
+        let res = driver.open_conversation("single1").await.unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(res.messages.len(), 1);
+        assert!(elapsed >= Duration::from_millis(1500));
+        assert!(elapsed < Duration::from_secs(4));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_conversation_waits_for_streaming_and_empty_model_skeleton() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = PacingConfig::with_state_dir(tmp.path().to_path_buf());
+        cfg.humanize = false;
+
+        let backend = MockBackend::with_snapshots(vec![
+            snap_for(None, Vec::new(), false),
+            snap_for(Some("target123"), vec![user_msg("q"), model_msg("")], true),
+            snap_for(Some("target123"), vec![user_msg("q"), model_msg("")], false),
+            snap_for(Some("target123"), vec![user_msg("q"), model_msg("final text")], false),
+        ]);
+        let driver = GeminiDriver::new(backend, cfg, Arc::new(|_| {}));
+        let res = driver.open_conversation("target123").await.unwrap();
+        assert_eq!(res.messages.len(), 2);
+        assert_eq!(res.messages[1].text, "final text");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_conversation_errors_when_target_id_never_appears() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = PacingConfig::with_state_dir(tmp.path().to_path_buf());
+        cfg.humanize = false;
+
+        let backend = MockBackend::with_snapshots(vec![snap_for(Some("other"), Vec::new(), false)]);
+        let driver = GeminiDriver::new(backend, cfg, Arc::new(|_| {}));
+        let err = driver.open_conversation("target123").await.unwrap_err();
+        assert!(matches!(err, DriverError::Timeout(_)));
+        assert!(err.to_string().contains("target123"));
     }
 }

@@ -218,6 +218,19 @@ pub fn tools_list() -> Value {
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
+            "name": "gemini_add_to_notebook",
+            "description": "Add/move the currently open conversation (or a specified conversation) into a notebook.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "notebook": { "type": "string", "description": "Target notebook id or title (partial match supported)." },
+                    "conversation": { "type": "string", "description": "Optional conversation id or title to open and move first; defaults to the currently open conversation." }
+                },
+                "required": ["notebook"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "gemini_conversations",
             "description": "List conversations from the Gemini sidebar with their ids and titles.",
             "inputSchema": {
@@ -648,6 +661,21 @@ impl McpServer {
                 let res = app.delete_notebook().await?;
                 Ok(json!({ "content": [{ "type": "text", "text": json_text(&serde_json::to_value(res)?) }] }))
             }
+            "gemini_add_to_notebook" => {
+                let notebook = args
+                    .get("notebook")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| DriverError::InvalidInput("notebook is required".to_string()))?;
+                let conversation = args.get("conversation").and_then(|v| v.as_str());
+                let app = self.ensure().await?;
+                let res = app.add_to_notebook(notebook, conversation).await?;
+                let mut val = serde_json::to_value(res)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("ok".into(), Value::Bool(true));
+                }
+                Ok(json!({ "content": [{ "type": "text", "text": json_text(&val) }] }))
+            }
             "gemini_conversations" => {
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
                 let app = self.ensure().await?;
@@ -822,12 +850,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tools_list_has_all_24_tools() {
+    fn tools_list_has_all_25_tools() {
         let tools = tools_list();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 24);
+        assert_eq!(arr.len(), 25);
         assert_eq!(arr[0]["name"], "gemini_status");
-        assert_eq!(arr[23]["name"], "gemini_screenshot");
+        assert_eq!(arr[24]["name"], "gemini_screenshot");
     }
 
     #[tokio::test]

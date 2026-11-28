@@ -94,9 +94,9 @@ fn mcp_stdio_roundtrip_and_eof_shutdown() {
 
     let list = by_id(serde_json::json!(2));
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 24);
+    assert_eq!(tools.len(), 25);
     assert_eq!(tools[0]["name"], "gemini_status");
-    assert_eq!(tools[23]["name"], "gemini_screenshot");
+    assert_eq!(tools[24]["name"], "gemini_screenshot");
 
     let parse_err = by_id(Value::Null);
     assert_eq!(parse_err["error"]["code"], -32700);
