@@ -599,6 +599,11 @@ impl CdpBackend {
             .await
     }
 
+    async fn evaluate_with_timeout(&self, expr: &str, timeout_ms: u64) -> Result<Value> {
+        self.with_client(|client| async move { client.evaluate(expr, true, Some(timeout_ms)).await })
+            .await
+    }
+
     async fn send_key(&self, args: Value) -> Result<()> {
         self.with_client(|client| {
             let args = args.clone();
@@ -1625,7 +1630,7 @@ impl TransportBackend for CdpBackend {
               }};
               let res = collect();
               let idle = 0;
-              for (let pass = 0; pass < 40 && res.out.length < limit && res.lastAnchor; pass++) {{
+              for (let pass = 0; pass < 100 && res.out.length < limit && res.lastAnchor; pass++) {{
                 const prevCount = res.out.length;
                 res.lastAnchor.scrollIntoView({{ block: 'end' }});
                 const scroller = res.lastAnchor.closest('infinite-scroller, conversations-list, [role="navigation"]') || res.lastAnchor.parentElement;
@@ -1636,7 +1641,7 @@ impl TransportBackend for CdpBackend {
                 res = collect();
                 if (res.out.length <= prevCount) {{
                   idle++;
-                  if (idle >= 2) break;
+                  if (idle >= 3) break;
                 }} else {{
                   idle = 0;
                 }}
@@ -1644,7 +1649,7 @@ impl TransportBackend for CdpBackend {
               return res.out.slice(0, limit);
             }})()"#
         );
-        let v = self.evaluate(&expr).await?;
+        let v = self.evaluate_with_timeout(&expr, 120_000).await?;
         let mut items: Vec<ConversationItem> = serde_json::from_value(v)?;
         items.truncate(limit);
         Ok(ConversationsResult { conversations: items })
@@ -1655,7 +1660,7 @@ impl TransportBackend for CdpBackend {
     }
 
     async fn open_conversation(&self, query: &str) -> Result<ConversationItem> {
-        let all = self.conversations(250).await?.conversations;
+        let all = self.conversations(1000).await?.conversations;
         let needle = query.trim().to_ascii_lowercase();
         let found = all
             .iter()
@@ -1726,12 +1731,84 @@ impl TransportBackend for CdpBackend {
     async fn open_notebook(&self, query: &str) -> Result<OpenNotebookResult> {
         let all = self.notebooks(50).await?.notebooks;
         let needle = query.trim().to_ascii_lowercase();
-        let found = all
+        let mut found = all
             .iter()
             .find(|n| n.id.eq_ignore_ascii_case(&needle))
             .or_else(|| all.iter().find(|n| n.title.to_ascii_lowercase() == needle))
             .or_else(|| all.iter().find(|n| n.title.to_ascii_lowercase().contains(&needle)))
             .cloned();
+
+        if let Some(ref nb) = found {
+            let target_url = format!("https://gemini.google.com{}", nb.href);
+            self.with_client(|client| {
+                let u = target_url.clone();
+                async move { client.navigate(&u).await }
+            })
+            .await?;
+        } else {
+            let needle_json = serde_json::to_string(&needle)?;
+            let clicked_all = self
+                .evaluate(
+                    r#"(() => {
+                      const link = [...document.querySelectorAll('a[href]')].find((a) => /\/notebooks\/view/i.test(a.getAttribute('href') || ''));
+                      if (!link) return false;
+                      link.click();
+                      return true;
+                    })()"#,
+                )
+                .await?
+                .as_bool()
+                .unwrap_or(false);
+            if clicked_all {
+                let expr = format!(
+                    r#"(async () => {{
+                      const needle = {needle_json};
+                      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+                      for (let w = 0; w < 20; w++) {{
+                        if (document.querySelector('.project-card')) break;
+                        await sleep(250);
+                      }}
+                      const getTitle = (card) => {{
+                        const lines = (card.innerText || '').split('\n').map((s) => s.trim()).filter(Boolean);
+                        return lines.find((s) => !/^\d+\s+sources?$/i.test(s) && s.length > 1) || lines[1] || lines[0] || '';
+                      }};
+                      for (let pass = 0; pass < 20; pass++) {{
+                        const cards = [...document.querySelectorAll('.project-card')];
+                        const exact = cards.find((c) => getTitle(c).toLowerCase() === needle);
+                        const partial = cards.find((c) => getTitle(c).toLowerCase().includes(needle));
+                        const pick = exact || partial;
+                        if (pick) {{
+                          const title = getTitle(pick);
+                          pick.scrollIntoView({{ block: 'center' }});
+                          pick.click();
+                          return title;
+                        }}
+                        const last = cards[cards.length - 1];
+                        if (!last) break;
+                        last.scrollIntoView({{ block: 'end' }});
+                        await sleep(500);
+                        if (document.querySelectorAll('.project-card').length <= cards.length && pass > 0) break;
+                      }}
+                      return null;
+                    }})()"#
+                );
+                if let Some(title) = self.evaluate(&expr).await?.as_str().map(ToOwned::to_owned) {
+                    let nav_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+                    while tokio::time::Instant::now() < nav_deadline {
+                        let snap_check = self.snapshot().await?;
+                        if let Some(nb_id) = snap_check.notebook_id {
+                            found = Some(NotebookItem {
+                                href: format!("/notebook/{nb_id}"),
+                                id: nb_id,
+                                title,
+                            });
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            }
+        }
 
         let Some(found) = found else {
             let sample: Vec<_> = all
@@ -1744,13 +1821,6 @@ impl TransportBackend for CdpBackend {
                 sample.join("\n")
             )));
         };
-
-        let target_url = format!("https://gemini.google.com{}", found.href);
-        self.with_client(|client| {
-            let u = target_url.clone();
-            async move { client.navigate(&u).await }
-        })
-        .await?;
 
         let deadline = tokio::time::Instant::now() + Duration::from_millis(25_000);
         let mut snap = self.snapshot().await?;

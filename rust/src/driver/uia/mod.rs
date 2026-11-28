@@ -77,6 +77,11 @@ pub async fn is_uia_alive() -> bool {
 }
 
 pub async fn wait_for_uia(timeout_ms: u64) -> Result<(AuthState, Option<String>)> {
+    if crate::process::is_screen_locked() {
+        return Err(DriverError::Other(
+            "Windows screen is locked (LogonUI.exe active); unlock the desktop so UI Automation can access the Gemini window.".to_string(),
+        ));
+    }
     let handle = UiaWorkerHandle::spawn();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let mut last_err: Option<String> = None;

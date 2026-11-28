@@ -10,7 +10,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, OpenProcess, PROCESS_TERMINATE,
+    TerminateProcess,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
@@ -70,7 +71,7 @@ pub fn resolve_transport(guard: &GuardStatus) -> Transport {
     }
 }
 
-pub fn find_gemini_pids() -> Vec<u32> {
+fn find_pids_by_exe(exe_name: &str) -> Vec<u32> {
     let mut pids = Vec::new();
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
@@ -88,7 +89,7 @@ pub fn find_gemini_pids() -> Vec<u32> {
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                if name.eq_ignore_ascii_case("Gemini.exe") {
+                if name.eq_ignore_ascii_case(exe_name) {
                     pids.push(entry.th32ProcessID);
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
@@ -99,6 +100,14 @@ pub fn find_gemini_pids() -> Vec<u32> {
         let _ = CloseHandle(snap);
     }
     pids
+}
+
+pub fn find_gemini_pids() -> Vec<u32> {
+    find_pids_by_exe("Gemini.exe")
+}
+
+pub fn is_screen_locked() -> bool {
+    !find_pids_by_exe("LogonUI.exe").is_empty()
 }
 
 pub fn is_running() -> bool {
@@ -184,20 +193,33 @@ pub async fn quit_app(timeout: Duration) -> Result<QuitResult> {
 }
 
 fn spawn_detached(install: &InstallInfo, args: &[String]) -> Result<u32> {
-    let child = Command::new(&install.launcher_exe)
-        .args(args)
-        .current_dir(&install.root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NEW_PROCESS_GROUP.0)
-        .spawn()
-        .map_err(|e| {
-            DriverError::Process(format!(
+    let spawn_with = |flags: u32| {
+        Command::new(&install.launcher_exe)
+            .args(args)
+            .current_dir(&install.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags)
+            .spawn()
+    };
+    let child = match spawn_with(CREATE_NEW_PROCESS_GROUP.0 | CREATE_BREAKAWAY_FROM_JOB.0) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            spawn_with(CREATE_NEW_PROCESS_GROUP.0).map_err(|err| {
+                DriverError::Process(format!(
+                    "Failed to launch {}: {err}",
+                    install.launcher_exe.display()
+                ))
+            })?
+        }
+        Err(e) => {
+            return Err(DriverError::Process(format!(
                 "Failed to launch {}: {e}",
                 install.launcher_exe.display()
-            ))
-        })?;
+            )));
+        }
+    };
     Ok(child.id())
 }
 

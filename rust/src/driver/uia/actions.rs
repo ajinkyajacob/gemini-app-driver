@@ -418,11 +418,17 @@ pub fn find_file_edit_in_dialog(
 }
 
 pub fn ensure_sidebar_open(ctx: &UiaCtx, doc: &IUIAutomationElement) {
-    if let Some(open_btn) = find_button_by_name(ctx, doc, "Open sidebar")
-        && find_button_by_name(ctx, doc, "Close sidebar").is_none()
-    {
-        let _ = invoke_element(&open_btn);
-        thread::sleep(Duration::from_millis(500));
+    let deadline = Instant::now() + Duration::from_millis(5000);
+    while Instant::now() < deadline {
+        if find_button_by_name(ctx, doc, "Close sidebar").is_some() {
+            return;
+        }
+        if let Some(open_btn) = find_button_by_name(ctx, doc, "Open sidebar") {
+            let _ = invoke_element(&open_btn);
+            thread::sleep(Duration::from_millis(500));
+            return;
+        }
+        thread::sleep(Duration::from_millis(250));
     }
 }
 

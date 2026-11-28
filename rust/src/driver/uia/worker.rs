@@ -16,7 +16,7 @@ use windows::Win32::UI::Accessibility::{
     ScrollAmount_NoAmount, UIA_EditControlTypeId, UIA_GroupControlTypeId,
     UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId, UIA_MenuControlTypeId,
     UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollItemPatternId,
-    UIA_ScrollPatternId, UIA_WindowControlTypeId,
+    UIA_ScrollPatternId, UIA_TextControlTypeId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -1108,14 +1108,107 @@ fn op_open_notebook(ctx: &UiaCtx, query: &str) -> Result<NotebookItem> {
         }
     }
 
-    let Some((target, item)) = by_id.or(exact).or(partial) else {
-        return Err(DriverError::InvalidInput(format!(
-            "No notebook matched \"{query}\". Some notebooks:\n{}",
-            sample.join("\n")
-        )));
-    };
-    invoke_element(&target)?;
-    Ok(item)
+    if let Some((target, item)) = by_id.or(exact).or(partial) {
+        invoke_element(&target)?;
+        return Ok(item);
+    }
+
+    // When >3 notebooks exist, Gemini collapses older ones behind "All notebooks" (/notebooks/view).
+    if let Some(all_nb) = find_hyperlink_by_name(ctx, &doc, "All notebooks") {
+        invoke_element(&all_nb)?;
+        let load_deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < load_deadline {
+            thread::sleep(Duration::from_millis(250));
+            let has_card = find_all_by_control_type(ctx, &doc, UIA_GroupControlTypeId)
+                .into_iter()
+                .any(|g| safe_class(&g).contains("project-card"));
+            if has_card {
+                break;
+            }
+        }
+
+        let mut exact_card = None;
+        let mut partial_card = None;
+        let mut seen_titles = HashSet::new();
+        for pass in 0..20 {
+            let cards: Vec<_> = find_all_by_control_type(ctx, &doc, UIA_GroupControlTypeId)
+                .into_iter()
+                .filter(|g| safe_class(g).contains("project-card"))
+                .collect();
+            let mut added = 0usize;
+            for card in &cards {
+                let mut card_title = String::new();
+                for txt in find_all_by_control_type(ctx, card, UIA_TextControlTypeId) {
+                    let tn = safe_name(&txt).trim().to_string();
+                    if tn.is_empty() {
+                        continue;
+                    }
+                    let low = tn.to_ascii_lowercase();
+                    if (low.ends_with(" source") || low.ends_with(" sources"))
+                        && low.split_whitespace().next().is_some_and(|w| w.chars().all(|c| c.is_ascii_digit()))
+                    {
+                        continue;
+                    }
+                    card_title = tn;
+                }
+                if card_title.is_empty() {
+                    continue;
+                }
+                if seen_titles.insert(card_title.to_ascii_lowercase()) {
+                    added += 1;
+                    if sample.len() < 15 {
+                        sample.push(format!("- {card_title}"));
+                    }
+                }
+                if exact_card.is_none() && card_title.eq_ignore_ascii_case(&needle) {
+                    exact_card = Some((card.clone(), card_title));
+                } else if partial_card.is_none() && card_title.to_ascii_lowercase().contains(&needle) {
+                    partial_card = Some((card.clone(), card_title));
+                }
+            }
+            if exact_card.is_some() || partial_card.is_some() {
+                break;
+            }
+            if pass > 0 && added == 0 {
+                break;
+            }
+            let Some(last_card) = cards.last() else {
+                break;
+            };
+            if !scroll_sidebar_anchor(ctx, last_card) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+
+        if let Some((chosen, chosen_title)) = exact_card.or(partial_card) {
+            if let Ok(sp) = unsafe {
+                chosen.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
+            } {
+                let _ = unsafe { sp.ScrollIntoView() };
+                thread::sleep(Duration::from_millis(250));
+            }
+            invoke_element(&chosen)?;
+            let nav_deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < nav_deadline {
+                thread::sleep(Duration::from_millis(250));
+                let cur_url = get_value(&doc).unwrap_or_default();
+                if let Some(caps) = RE_NB_URL.captures(&cur_url) {
+                    let nb_id = caps[1].to_string();
+                    return Ok(NotebookItem {
+                        href: format!("/notebook/{nb_id}"),
+                        id: nb_id,
+                        title: chosen_title,
+                    });
+                }
+            }
+        }
+    }
+
+    Err(DriverError::InvalidInput(format!(
+        "No notebook matched \"{query}\". Some notebooks:\n{}",
+        sample.join("\n")
+    )))
 }
 
 fn op_notebook_chats(ctx: &UiaCtx) -> Result<NotebookChatsResult> {
