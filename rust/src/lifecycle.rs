@@ -483,9 +483,10 @@ where
         }
 
         if is_running() {
-            log("surfacing Gemini window for UI Automation");
-            launch_uia(&install)?;
-            if let Ok((auth, url)) = wait_for_uia(8000).await {
+            // The app is already up; a fresh launch would spawn another window that
+            // steals focus (and can race a batch that is already running). Wait for the
+            // existing window to become automatable instead.
+            if let Ok((auth, url)) = wait_for_uia(8_000).await {
                 return Ok(EnsureSession {
                     transport: Transport::Uia,
                     port,

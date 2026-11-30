@@ -19,7 +19,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, PostMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_KEYDOWN, WM_KEYUP,
+    IsIconic, PostMessageW, SW_SHOWNOACTIVATE, ShowWindow, WM_KEYDOWN, WM_KEYUP,
 };
 
 use crate::driver::uia::actions::{
@@ -315,12 +315,13 @@ fn op_probe(ctx: &UiaCtx) -> ProbeInfo {
 
 fn op_bring_to_front(ctx: &UiaCtx) -> Result<bool> {
     let win = require_gemini_window(ctx, false)?;
-    if let Some(hwnd) = safe_hwnd(&win) {
+    if let Some(hwnd) = safe_hwnd(&win)
+        && unsafe { IsIconic(hwnd).as_bool() }
+    {
+        // Restore without activation: making the window visible must not move the
+        // user's focus away from whatever they are doing.
         unsafe {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(hwnd);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     }
     Ok(true)
