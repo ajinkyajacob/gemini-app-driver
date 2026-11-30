@@ -12,11 +12,10 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation3, IUIAutomationElement,
-    IUIAutomationScrollItemPattern, IUIAutomationScrollPattern, ScrollAmount_LargeIncrement,
-    ScrollAmount_NoAmount, UIA_EditControlTypeId, UIA_GroupControlTypeId,
+    IUIAutomationScrollItemPattern, UIA_EditControlTypeId, UIA_GroupControlTypeId,
     UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId, UIA_MenuControlTypeId,
     UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollItemPatternId,
-    UIA_ScrollPatternId, UIA_TextControlTypeId, UIA_WindowControlTypeId,
+    UIA_TextControlTypeId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -27,9 +26,9 @@ use crate::driver::uia::actions::{
     close_open_menus, ensure_notebooks_expanded, ensure_sidebar_open, expand_element,
     find_file_dialog, find_file_edit_in_dialog, find_open_button_in_dialog, find_tool_candidate,
     invoke_element, open_model_picker_menu, open_tools_menu, read_menu_entries,
-    read_model_picker_data, read_notebook_chat_rows, read_thinking_from_open_picker,
-    strip_selected_prefix, toggle_element, toggle_state_is_on, wait_for_file_dialog,
-    wait_for_sidebar_links,
+    read_model_picker_data, read_notebook_chats_paged, read_thinking_from_open_picker,
+    scroll_sidebar_anchor, strip_selected_prefix, toggle_element, toggle_state_is_on,
+    wait_for_file_dialog, wait_for_sidebar_links,
 };
 use crate::driver::uia::screenshot::{capture_window_rgba, crop_rgba, encode_png};
 use crate::driver::uia::tree::{
@@ -123,7 +122,7 @@ pub enum UiaOp {
     OpenConversation { query: String },
     Notebooks { limit: usize },
     OpenNotebook { query: String },
-    NotebookChats,
+    NotebookChats { limit: usize },
     OpenNotebookChat { title: String },
     NewNotebook { name: String },
     RenameNotebook { name: String },
@@ -276,7 +275,7 @@ fn dispatch_op(ctx: &UiaCtx, op: UiaOp) -> Result<UiaReply> {
         }
         UiaOp::Notebooks { limit } => Ok(UiaReply::Notebooks(op_notebooks(ctx, limit)?)),
         UiaOp::OpenNotebook { query } => Ok(UiaReply::NotebookItem(op_open_notebook(ctx, &query)?)),
-        UiaOp::NotebookChats => Ok(UiaReply::NotebookChats(op_notebook_chats(ctx)?)),
+        UiaOp::NotebookChats { limit } => Ok(UiaReply::NotebookChats(op_notebook_chats(ctx, limit)?)),
         UiaOp::OpenNotebookChat { title } => {
             op_open_notebook_chat(ctx, &title)?;
             Ok(UiaReply::Unit)
@@ -818,44 +817,6 @@ fn op_attach(ctx: &UiaCtx, paths: &[PathBuf]) -> Result<AttachResult> {
     })
 }
 
-fn scroll_sidebar_anchor(ctx: &UiaCtx, anchor: &IUIAutomationElement) -> bool {
-    let mut scrolled = false;
-    if let Ok(item_pat) = unsafe {
-        anchor.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
-    } && unsafe { item_pat.ScrollIntoView().is_ok() }
-    {
-        scrolled = true;
-    }
-
-    let mut cur = anchor.clone();
-    for _ in 0..8 {
-        let Ok(parent) = (unsafe { ctx.walker.GetParentElement(&cur) }) else {
-            break;
-        };
-        if let Ok(scroll_pat) = unsafe {
-            parent.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
-        } {
-            let can_v = unsafe { scroll_pat.CurrentVerticallyScrollable() }
-                .map(|b| b.as_bool())
-                .unwrap_or(false);
-            if can_v {
-                let moved = unsafe {
-                    scroll_pat.SetScrollPercent(-1.0, 100.0).is_ok()
-                        || scroll_pat
-                            .Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement)
-                            .is_ok()
-                };
-                if moved {
-                    scrolled = true;
-                }
-                break;
-            }
-        }
-        cur = parent;
-    }
-    scrolled
-}
-
 fn wait_for_more_conv_links(
     ctx: &UiaCtx,
     doc: &IUIAutomationElement,
@@ -1211,7 +1172,7 @@ fn op_open_notebook(ctx: &UiaCtx, query: &str) -> Result<NotebookItem> {
     )))
 }
 
-fn op_notebook_chats(ctx: &UiaCtx) -> Result<NotebookChatsResult> {
+fn op_notebook_chats(ctx: &UiaCtx, limit: usize) -> Result<NotebookChatsResult> {
     let doc = require_gemini_doc(ctx)?;
     let url = get_value(&doc).unwrap_or_default();
     let Some(caps) = RE_NB_URL.captures(&url) else {
@@ -1219,7 +1180,9 @@ fn op_notebook_chats(ctx: &UiaCtx) -> Result<NotebookChatsResult> {
             "Open a notebook first (run open-notebook).".to_string(),
         ));
     };
-    let (chats, _) = read_notebook_chat_rows(ctx, &doc);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (mut chats, _) = read_notebook_chats_paged(ctx, &doc, limit, deadline);
+    chats.truncate(limit);
     Ok(NotebookChatsResult {
         notebook_id: caps[1].to_string(),
         chats,
@@ -1238,7 +1201,8 @@ fn op_open_notebook_chat(ctx: &UiaCtx, title: &str) -> Result<()> {
             "Open a notebook first (run open-notebook).".to_string(),
         ));
     }
-    let (chats, rows) = read_notebook_chat_rows(ctx, &doc);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (chats, rows) = read_notebook_chats_paged(ctx, &doc, 1000, deadline);
     let idx = chats
         .iter()
         .position(|c| c.title.eq_ignore_ascii_case(&wanted))

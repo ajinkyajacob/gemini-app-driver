@@ -382,9 +382,28 @@ impl TransportBackend for UiaBackend {
             snap = self.snapshot().await?;
         }
         tokio::time::sleep(Duration::from_millis(600)).await;
-        let past_chats = match self.call(UiaOp::NotebookChats, DEFAULT_UIA_TIMEOUT_MS).await {
-            Ok(UiaReply::NotebookChats(res)) => res.chats,
-            _ => Vec::new(),
+        let past_chats = {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(10_000);
+            let mut chats = Vec::new();
+            loop {
+                match self
+                    .call(UiaOp::NotebookChats { limit: 500 }, DEFAULT_UIA_TIMEOUT_MS)
+                    .await
+                {
+                    Ok(UiaReply::NotebookChats(res)) => {
+                        chats = res.chats;
+                        if !chats.is_empty() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            chats
         };
 
         Ok(OpenNotebookResult {
@@ -397,7 +416,7 @@ impl TransportBackend for UiaBackend {
 
     async fn notebook_chats(&self, _notebook_id: &str) -> Result<NotebookChatsResult> {
         match self
-            .call(UiaOp::NotebookChats, DEFAULT_UIA_TIMEOUT_MS)
+            .call(UiaOp::NotebookChats { limit: 500 }, DEFAULT_UIA_TIMEOUT_MS)
             .await?
         {
             UiaReply::NotebookChats(c) => Ok(c),

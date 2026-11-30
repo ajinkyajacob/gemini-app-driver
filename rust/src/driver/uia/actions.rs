@@ -12,8 +12,10 @@ use windows::Win32::UI::Accessibility::{
     UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId,
     UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HyperlinkControlTypeId,
     UIA_InvokePatternId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
-    UIA_WindowControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
+    UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_WindowControlTypeId,
+    IUIAutomationScrollItemPattern, IUIAutomationScrollPattern, ScrollAmount_LargeIncrement,
+    ScrollAmount_NoAmount,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -460,6 +462,44 @@ pub fn ensure_notebooks_expanded(ctx: &UiaCtx, doc: &IUIAutomationElement) {
     }
 }
 
+pub fn scroll_sidebar_anchor(ctx: &UiaCtx, anchor: &IUIAutomationElement) -> bool {
+    let mut scrolled = false;
+    if let Ok(item_pat) = unsafe {
+        anchor.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
+    } && unsafe { item_pat.ScrollIntoView().is_ok() }
+    {
+        scrolled = true;
+    }
+
+    let mut cur = anchor.clone();
+    for _ in 0..8 {
+        let Ok(parent) = (unsafe { ctx.walker.GetParentElement(&cur) }) else {
+            break;
+        };
+        if let Ok(scroll_pat) = unsafe {
+            parent.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+        } {
+            let can_v = unsafe { scroll_pat.CurrentVerticallyScrollable() }
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
+            if can_v {
+                let moved = unsafe {
+                    scroll_pat.SetScrollPercent(-1.0, 100.0).is_ok()
+                        || scroll_pat
+                            .Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement)
+                            .is_ok()
+                };
+                if moved {
+                    scrolled = true;
+                }
+                break;
+            }
+        }
+        cur = parent;
+    }
+    scrolled
+}
+
 pub fn read_notebook_chat_rows(
     ctx: &UiaCtx,
     doc: &IUIAutomationElement,
@@ -487,4 +527,64 @@ pub fn read_notebook_chat_rows(
         chats.push(NotebookChatItem { title, when });
     }
     (chats, row_elements)
+}
+
+fn notebook_chat_list(ctx: &UiaCtx, doc: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+    let mut cur = find_all_by_control_type(ctx, doc, UIA_HyperlinkControlTypeId)
+        .into_iter()
+        .find(|el| safe_class(el).contains("project-chat-row-content"))?;
+    for _ in 0..8 {
+        cur = unsafe { ctx.walker.GetParentElement(&cur).ok()? };
+        if safe_class(&cur).contains("chat-history") {
+            return Some(cur);
+        }
+    }
+    None
+}
+
+fn chat_titles(ctx: &UiaCtx, doc: &IUIAutomationElement) -> HashSet<String> {
+    read_notebook_chat_rows(ctx, doc)
+        .0
+        .into_iter()
+        .map(|c| format!("{}\u{1f}{}", c.title, c.when))
+        .collect()
+}
+
+pub fn read_notebook_chats_paged(
+    ctx: &UiaCtx,
+    doc: &IUIAutomationElement,
+    max_chats: usize,
+    deadline: Instant,
+) -> (Vec<NotebookChatItem>, Vec<IUIAutomationElement>) {
+    let mut rows = read_notebook_chat_rows(ctx, doc);
+    let container = notebook_chat_list(ctx, doc);
+    let mut seen = chat_titles(ctx, doc);
+    let mut idle = 0usize;
+
+    while rows.0.len() < max_chats && Instant::now() < deadline && idle < 3 {
+        let before = rows.0.len();
+        if let Some(item) = rows.1.last() {
+            let _ = scroll_sidebar_anchor(ctx, item);
+        } else if let Some(container) = container.as_ref()
+            && let Ok(scroll_pat) = unsafe {
+                container.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+            }
+        {
+            let _ = unsafe {
+                scroll_pat
+                    .SetScrollPercent(-1.0, 100.0)
+                    .or_else(|_| scroll_pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement))
+            };
+        }
+        thread::sleep(Duration::from_millis(350));
+        rows = read_notebook_chat_rows(ctx, doc);
+        let now = chat_titles(ctx, doc);
+        idle = if now.len() > seen.len() { 0 } else { idle + 1 };
+        seen.extend(now);
+        if rows.0.len() <= before && idle >= 3 {
+            break;
+        }
+    }
+
+    rows
 }

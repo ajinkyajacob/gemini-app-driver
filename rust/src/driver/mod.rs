@@ -1022,7 +1022,7 @@ impl<B: TransportBackend> GeminiDriver<B> {
 
     pub async fn notebooks(&self, limit: usize) -> Result<NotebooksResult> {
         self.read(|| async {
-            self.ready_impl(DEFAULT_READY_TIMEOUT_MS).await?;
+            self.page_impl(DEFAULT_READY_TIMEOUT_MS).await?;
             self.backend.notebooks(limit).await
         })
         .await
@@ -1030,15 +1030,41 @@ impl<B: TransportBackend> GeminiDriver<B> {
 
     pub async fn open_notebook(&self, query: &str) -> Result<OpenNotebookResult> {
         self.locked(|| async {
-            self.ready_impl(DEFAULT_READY_TIMEOUT_MS).await?;
+            self.page_impl(DEFAULT_READY_TIMEOUT_MS).await?;
             self.backend.open_notebook(query).await
         })
         .await
     }
 
+    async fn page_impl(&self, timeout_ms: u64) -> Result<PageSnapshot> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let mut last_err: Option<DriverError> = None;
+        while tokio::time::Instant::now() < deadline {
+            match self.backend.snapshot().await {
+                Ok(snap) => {
+                    if is_sign_in_url(&snap.url) {
+                        return Err(DriverError::sign_in_required(
+                            format!("Gemini is asking for a Google sign-in ({}). {SIGN_IN_HINT}", snap.url),
+                            Some(snap.url),
+                        ));
+                    }
+                    return Ok(snap);
+                }
+                Err(err @ DriverError::AuthRequired { .. }) => return Err(err),
+                Err(err) => last_err = Some(err),
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        Err(DriverError::Timeout(
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "Gemini page did not load.".to_string()),
+        ))
+    }
+
     pub async fn notebook_chats(&self) -> Result<NotebookChatsResult> {
         self.read(|| async {
-            let snap = self.ready_impl(DEFAULT_READY_TIMEOUT_MS).await?;
+            let snap = self.page_impl(DEFAULT_READY_TIMEOUT_MS).await?;
             let notebook_id = snap.notebook_id.ok_or_else(|| {
                 DriverError::InvalidInput("Open a notebook first (run open-notebook).".to_string())
             })?;
@@ -1049,7 +1075,7 @@ impl<B: TransportBackend> GeminiDriver<B> {
 
     pub async fn open_notebook_chat(&self, title: &str) -> Result<OpenNotebookChatResult> {
         self.locked(|| async {
-            let snap = self.ready_impl(DEFAULT_READY_TIMEOUT_MS).await?;
+            let snap = self.page_impl(DEFAULT_READY_TIMEOUT_MS).await?;
             if snap.notebook_id.is_none() {
                 return Err(DriverError::InvalidInput(
                     "Open a notebook first (run open-notebook).".to_string(),
