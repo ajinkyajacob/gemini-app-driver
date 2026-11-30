@@ -215,6 +215,18 @@ pub async fn run_cli() -> Result<i32> {
 }
 
 pub async fn run_parsed_cli(cli: Cli) -> Result<i32> {
+    // Gemini activates its own window when the page navigates; remember what the user
+    // had in front so we can hand it back when this command finishes.
+    let mut focus = crate::focus::FocusGuard::capture(!matches!(
+        cli.command,
+        Some(Command::Help) | Some(Command::Mcp) | None
+    ));
+    let result = run_command(cli).await;
+    focus.restore();
+    result
+}
+
+async fn run_command(cli: Cli) -> Result<i32> {
     let port = cli.flags.port.unwrap_or_else(default_port);
     let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|line: &str| {
         eprintln!("[gemini-driver] {line}");

@@ -457,9 +457,9 @@ fn op_send_prompt(ctx: &UiaCtx) -> Result<()> {
         return Ok(());
     }
     if let Some(edit) = find_edit(ctx, &doc) {
-        unsafe {
-            let _ = edit.SetFocus();
-        }
+        // No SetFocus(): focusing the editor activates the Gemini window and pulls it
+        // in front of the user. Post the keystroke to the window instead.
+        let _ = edit;
         let win = require_gemini_window(ctx, true)?;
         if let Some(hwnd) = safe_hwnd(&win) {
             unsafe {

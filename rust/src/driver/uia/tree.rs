@@ -17,7 +17,6 @@ use windows::Win32::UI::Accessibility::{
     UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_TableControlTypeId,
     UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_SHOWNOACTIVATE, ShowWindow};
 use windows::core::BSTR;
 
 use crate::driver::{ChatMessage, ImageDetail, MessageRole};
@@ -317,7 +316,7 @@ pub fn find_hyperlink_by_url_regex(
         })
 }
 
-pub fn find_gemini_window(ctx: &UiaCtx, ensure_visible: bool) -> Option<IUIAutomationElement> {
+pub fn find_gemini_window(ctx: &UiaCtx, _ensure_visible: bool) -> Option<IUIAutomationElement> {
     let pids: HashSet<u32> = find_gemini_pids().into_iter().collect();
     if pids.is_empty() {
         return None;
@@ -346,16 +345,9 @@ pub fn find_gemini_window(ctx: &UiaCtx, ensure_visible: bool) -> Option<IUIAutom
         }
     }
 
-    if let Some(ref w) = best
-        && ensure_visible
-        && let Some(hwnd) = safe_hwnd(w)
-        && unsafe { IsIconic(hwnd).as_bool() }
-    {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-        thread::sleep(Duration::from_millis(350));
-    }
+    // Deliberately never call ShowWindow/SetForegroundWindow here. Un-minimizing or
+    // activating the app moves the user's focus away from what they are doing, and
+    // UIA patterns do not require a visible window to drive the page.
 
     best
 }

@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod driver;
 pub mod error;
+pub mod focus;
 pub mod guard;
 pub mod lifecycle;
 pub mod mcp;
